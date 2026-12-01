@@ -206,10 +206,13 @@ fn rule_arg(inv: &Invocation<'_>) -> Result<String> {
         .ok_or_else(|| Error::MissingArgument("n".to_string()))?;
     check_name("chunking", n)?;
     if !inv.capability.allows(&chunking_scope(n)) {
-        return Err(Error::Denied(format!(
-            "reading the chunking rule `{n}` takes `{}`",
-            chunking_scope(n)
-        )));
+        return Err(Error::Denied(
+            format!(
+                "reading the chunking rule `{n}` takes `{}`",
+                chunking_scope(n)
+            )
+            .into(),
+        ));
     }
     Ok(n.to_string())
 }

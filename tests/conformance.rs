@@ -178,7 +178,7 @@ fn conforms() {
             Arc::new(mount(&scratch)),
             Arc::new(ikigai_store::space(seeded_store())),
             Arc::new(llm),
-            Arc::new(ikigai_shacl::space()),
+            Arc::new(shacl_bridge()),
         ];
         ikigai_core::Kernel::new(Arc::new(ikigai_core::Fallback::new(spaces)))
     };

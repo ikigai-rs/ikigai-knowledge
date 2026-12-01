@@ -8,10 +8,7 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use ikigai_core::{
-    ArgRef, Capability, Error, Exact, FnEndpoint, Invocation, Iri, Kernel, ReprType,
-    Representation, Request, Verb,
-};
+use ikigai_core::{ArgRef, Capability, Error, Iri, Kernel, Request, Verb};
 
 const A: &str = "# Alpha\n\nThe first file says one thing.\n\nAnd then a second paragraph.\n";
 /// A year later: a paragraph inserted above, and the cited words moved down.
@@ -349,20 +346,30 @@ fn the_persistent_iri_is_a_302_to_the_passage_as_of_its_revision() {
     );
     change(&kernel, &scratch, A_LATER);
 
-    let registry = FnEndpoint::new("registry-source", |_: &Invocation<'_>| {
-        Ok(Representation::new(
-            ReprType::new("application/json"),
+    // The core 0.5 cascade: ikigai-name 0.9.0 is on core 0.3, so the resolver's kernel is
+    // built on the `ikigai-core-03` alias, and only text crosses between the two kernels (the
+    // persistent path in, the location out). Waits for ikigai-name on core 0.5: build it on
+    // `ikigai_core` again then.
+    use ikigai_core_03 as old;
+    let registry = old::FnEndpoint::new("registry-source", |_: &old::Invocation<'_>| {
+        Ok(old::Representation::new(
+            old::ReprType::new("application/json"),
             REGISTRY.as_bytes().to_vec(),
         ))
     });
-    let names = Kernel::new(Arc::new(
-        ikigai_name::space().bind(Exact::new(ikigai_name::REGISTRY_IRI), registry),
+    let names = old::Kernel::new(Arc::new(
+        ikigai_name::space().bind(old::Exact::new(ikigai_name::REGISTRY_IRI), registry),
     ));
-    let ask = get("urn:name:document").with_arg(
+    let ask = old::Request::new(
+        old::Verb::Source,
+        old::Iri::parse("urn:name:document").expect("an IRI"),
+    )
+    .with_arg(
         "path",
-        ArgRef::Inline(format!("knowledge/{path}").into_bytes()),
+        old::ArgRef::Inline(format!("knowledge/{path}").into_bytes()),
     );
-    let answer = issue(&names, ask, &Capability::root()).expect("the namespace answers");
+    let answer = futures::executor::block_on(names.issue(ask, &old::Capability::root()))
+        .expect("the namespace answers");
     let redirect = answer.as_redirect().expect("a typed redirect");
     assert_eq!(redirect.status.code(), 302);
     let location = redirect.location.as_str();

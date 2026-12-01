@@ -359,10 +359,9 @@ impl Endpoint for SourceEndpoint {
         // The module's own rule, before anything is read: a caller who may not read this
         // source learns nothing about whether it is declared.
         if !inv.capability.allows(&source_scope(name)) {
-            return Err(Error::Denied(format!(
-                "reading the source `{name}` takes `{}`",
-                source_scope(name)
-            )));
+            return Err(Error::Denied(
+                format!("reading the source `{name}` takes `{}`", source_scope(name)).into(),
+            ));
         }
         let file_iri =
             Iri::parse(&file).map_err(|e| Error::Endpoint(format!("source `{name}`: {e}")))?;

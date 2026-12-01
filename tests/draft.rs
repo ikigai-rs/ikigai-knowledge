@@ -91,7 +91,7 @@ fn host_with(
         Arc::new(ikigai_knowledge::space_with_verdicts(kept)),
         Arc::new(mount(scratch)),
         Arc::new(llm),
-        Arc::new(ikigai_shacl::space()),
+        Arc::new(shacl_bridge()),
     ];
     if let Some(store) = store {
         spaces.push(Arc::new(ikigai_store::space(store)));
@@ -841,7 +841,7 @@ fn two_acts_at_once_never_drop_one() {
         Arc::new(ikigai_knowledge::space_with_verdicts(racing.clone())),
         Arc::new(mount(&scratch)),
         Arc::new(llm),
-        Arc::new(ikigai_shacl::space()),
+        Arc::new(shacl_bridge()),
     ];
     let kernel = Kernel::new(Arc::new(Fallback::new(spaces)));
     let alice = judge(&scratch, ALICE_PERSON);
@@ -1004,4 +1004,65 @@ fn the_kept_revision_answers_only_its_document_and_only_a_caller_who_may_read_it
     // (c) The caller who holds the read gets the words judged.
     let words = issue(&kernel, request(Verb::Source, &judged, &[]), &reader).expect("as of");
     assert_eq!(text(&words), "Brian decided to adopt oxigraph.");
+}
+
+/// Core 0.4 made a refusal carry the scopes the kernel's floor found missing (`Denial`). The
+/// module rewords a refused read of the judged document, and the reworded refusal still names
+/// those scopes, so a host's door can log what the caller needed.
+#[test]
+fn a_reworded_refusal_keeps_the_scopes_the_caller_lacked() {
+    use ikigai_core::{Description, EndpointSpace, FnEndpoint, ReprType, Representation};
+    const GUARD: &str = "urn:cap:example:docs:read";
+    let scratch = setup("as-of-lacking");
+    let alice = judge(&scratch, ALICE_PERSON);
+    let kept = verdicts();
+    let document = format!("{FILE_PREFIX}docs/decision.md");
+    let revision = revision_of(DOC);
+    {
+        let (kernel, _) = host_with(&scratch, REPLY, None, kept.clone());
+        read_draft(&kernel, None, &alice).expect("the draft, which keeps its revision");
+    }
+    // The host now serves the document from an endpoint whose floor declares GUARD.
+    let guarded = FnEndpoint::new("guarded-document", |_| {
+        Ok(Representation::new(
+            ReprType::new("text/markdown"),
+            b"Rewritten since.\n".to_vec(),
+        ))
+    })
+    .with_description(
+        Description::new("guarded-document")
+            .verb(Verb::Source)
+            .requires(GUARD),
+    );
+    let guard = EndpointSpace::new().bind(
+        ikigai_core::UriTemplate::parse(&document).expect("a template"),
+        guarded,
+    );
+    let (llm, _) = llm_stub(OTHER_REPLY);
+    let spaces: Vec<Arc<dyn Space>> = vec![
+        Arc::new(guard),
+        Arc::new(ikigai_knowledge::space_with_verdicts(kept)),
+        Arc::new(mount(&scratch)),
+        Arc::new(llm),
+        Arc::new(shacl_bridge()),
+    ];
+    let kernel = Kernel::new(Arc::new(Fallback::new(spaces)));
+    let elsewhere = Capability::scoped([
+        VERDICT_READ.to_string(),
+        format!(
+            "urn:cap:fs:read:{}",
+            scratch.knowledge().join("revision").display()
+        ),
+    ]);
+    let judged = passage_at_iri(&revision, &document, 0, 32);
+    let refused =
+        issue(&kernel, request(Verb::Source, &judged, &[]), &elsewhere).expect_err("refused");
+    match &refused {
+        Error::Denied(why) => assert!(
+            why.contains(&format!("you may not read `{document}`")),
+            "{why}"
+        ),
+        other => panic!("refused, not {other:?}"),
+    }
+    assert_eq!(refused.lacking(), [GUARD.to_string()], "{refused:?}");
 }

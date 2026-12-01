@@ -139,10 +139,13 @@ impl Endpoint for DocumentEndpoint {
         // The source's rule, before anything is read: a caller who may not read the source
         // learns nothing about which documents it holds.
         if !inv.capability.allows(&source_scope(name)) {
-            return Err(Error::Denied(format!(
-                "reading the documents of the source `{name}` takes `{}`",
-                source_scope(name)
-            )));
+            return Err(Error::Denied(
+                format!(
+                    "reading the documents of the source `{name}` takes `{}`",
+                    source_scope(name)
+                )
+                .into(),
+            ));
         }
         check_id(id)?;
         let base = read_base(inv, name).await?;

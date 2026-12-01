@@ -496,14 +496,21 @@ async fn may_read_document(inv: &Invocation<'_>, document: &str) -> Result<()> {
             inv.depends_on(document);
             Ok(())
         }
-        Err(Error::Denied(why)) => Err(Error::Denied(format!(
-            "you may not read `{document}`, so its text as of an earlier revision is not \
-             shown to you either ({why})"
-        ))),
-        Err(Error::Unresolved(_)) => Err(Error::Denied(format!(
-            "nothing in this kernel serves `{document}`, so no one can say you may read it, \
-             and its text as of an earlier revision is not shown"
-        ))),
+        // Reworded, the scopes the floor found missing kept (`Error::lacking`).
+        Err(Error::Denied(why)) => {
+            let message = format!(
+                "you may not read `{document}`, so its text as of an earlier revision is not \
+                 shown to you either ({why})"
+            );
+            Err(Error::Denied(why.reworded(message)))
+        }
+        Err(Error::Unresolved(_)) => Err(Error::Denied(
+            format!(
+                "nothing in this kernel serves `{document}`, so no one can say you may read it, \
+                 and its text as of an earlier revision is not shown"
+            )
+            .into(),
+        )),
         Err(e) => Err(e),
     }
 }

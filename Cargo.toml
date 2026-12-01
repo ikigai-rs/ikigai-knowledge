@@ -13,11 +13,9 @@ categories = ["wasm", "text-processing"]
 
 [dependencies]
 # The released kernel, consumed from crates.io, so a host links exactly one `ikigai-core`.
-# 0.3.5 is the newest release: this crate uses `Invocation::depends_on` on a miss (core
-# 0.1.93, ledger #1079), the declared-capability floor and `space_iri`, all older than 0.3.0,
-# so the TRUE floor is 0.3.0, the line the hosts run; 0.3.5 is stated so a fresh resolve and
-# CI's cached index agree on one core. ⚠ Under 0.x a caret is a range: `<0.4.0`.
-ikigai-core = "0.3.5"
+# The core 0.5 cascade: 0.5.7 = clean reuse on by default.
+# ⚠ Under 0.x a caret is a range: `"0.5.7"` is `<0.6.0`.
+ikigai-core = "0.5.7"
 # The source endpoint reads through the kernel, whose `invoke` is `async_trait`.
 async-trait = "0.1"
 blake3 = "1"
@@ -39,27 +37,31 @@ futures = "0.3"
 # The store the work ledger lives in, so the tests read the ledger's named graphs through the
 # NARROW doors (`urn:iki:store:graph-construct`, `urn:iki:store:graphs`) under published
 # grants, the way a host serves them. A DEV-dependency only: this crate reaches the store
-# through the kernel, by IRI. 0.5.0 is the newest release, on core 0.3.
-# ⚠ `"0.5.0"` is `<0.6.0`.
-ikigai-store = "0.5.0"
+# through the kernel, by IRI. 0.7.1 is its core-0.5 release. ⚠ `"0.7.1"` is `<0.8.0`.
+ikigai-store = "0.7.1"
 # The file module a host binds at `urn:knowledge:file:path:{path}` over the config home's
 # `knowledge` directory, so the tests read declarations the way a host serves them. A
 # DEV-dependency only: which file module answers there is the host's choice, and this crate
-# opens no file itself (Hypothesis H). 0.4.2 is the newest file module on core 0.3.
-# ⚠ `"0.4.2"` is `<0.5.0`.
-ikigai-fs = "0.4.2"
-# The module recipe as one test (`tests/conformance.rs`). 0.14.0 is the newest release and
-# the conformance on core 0.3.0; every check runs by default since 0.12.0.
-# ⚠ `"0.14.0"` is `<0.15.0`.
-ikigai-conformance = "0.14.0"
+# opens no file itself (Hypothesis H). 0.7.0 is its core-0.5 release.
+# ⚠ `"0.7.0"` is `<0.8.0`.
+ikigai-fs = "0.7.0"
+# The module recipe as one test (`tests/conformance.rs`). 0.16.0 is the conformance on
+# core 0.5; every check runs by default since 0.12.0. ⚠ `"0.16.0"` is `<0.17.0`.
+ikigai-conformance = "0.16.0"
 # The persistent-naming resolver, so a test shows an as-of passage's HTTP IRI answered with a
 # 302 by a `redirect` claim and its rule, then followed to the passage. A DEV-dependency
 # only: which resolver answers for a namespace is the operator's choice. 0.9.0 is the newest
-# release, on core 0.3. ⚠ `"0.9.0"` is `<0.10.0`.
+# release, on core 0.3, so the test runs it on `ikigai-core-03` below. ⚠ `"0.9.0"` is `<0.10.0`.
 ikigai-name = "0.9.0"
 # The SHACL validator a host binds at `urn:shacl:validate`, so the tests check a draft against
 # its ontology the way a host serves the check. A DEV-dependency only: this crate reaches it
 # through the kernel, by IRI. 0.6.1 is the newest release on core 0.3 (0.7 moved to core 0.4);
 # default features off is its core subset validator, which refuses by name any SHACL term it
-# does not implement. ⚠ `"0.6.1"` is `<0.7.0`.
+# does not implement. Still on core 0.3, so the tests run it on `ikigai-core-03` below and
+# bridge it as text. ⚠ `"0.6.1"` is `<0.7.0`.
 ikigai-shacl = { version = "0.6.1", default-features = false }
+# Test-only alias, the core 0.5 cascade: the OLD core that ikigai-name 0.9.0 and ikigai-shacl
+# 0.6.1 are built on. A test builds its own kernel on it, binds the old crate there and passes
+# data across as text, never as types, so the module's tests link one core of their own.
+# Waits for ikigai-name and ikigai-shacl on core 0.5: remove it then, and move both.
+ikigai-core-03 = { package = "ikigai-core", version = "0.3.5" }

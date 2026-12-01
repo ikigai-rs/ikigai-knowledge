@@ -133,10 +133,13 @@ pub(crate) async fn readable_graphs(inv: &Invocation<'_>, corpus: &str) -> Resul
     // Before anything is read: a caller who may not read this corpus learns nothing about
     // whether it is declared.
     if !inv.capability.allows(&corpus_scope(corpus)) {
-        return Err(Error::Denied(format!(
-            "reading the corpus `{corpus}` takes `{}`",
-            corpus_scope(corpus)
-        )));
+        return Err(Error::Denied(
+            format!(
+                "reading the corpus `{corpus}` takes `{}`",
+                corpus_scope(corpus)
+            )
+            .into(),
+        ));
     }
     let base = format!("{CORPUS_PREFIX}{corpus}");
     let what = format!("corpus `{corpus}`");
