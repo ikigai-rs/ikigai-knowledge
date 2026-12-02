@@ -592,25 +592,29 @@ async fn replay(inv: &Invocation<'_>, verdict: &Verdict) -> Result<Replay> {
 /// declares a person.
 async fn person(inv: &Invocation<'_>, store: &dyn VerdictStore) -> Result<String> {
     if !inv.capability.allows(VERDICT_WRITE) {
-        return Err(Error::Denied(format!(
-            "writing a verdict takes `{VERDICT_WRITE}`, and a principal declared a person"
-        )));
+        return Err(Error::Denied(
+            format!("writing a verdict takes `{VERDICT_WRITE}`, and a principal declared a person")
+                .into(),
+        ));
     }
     let Some(principal) = inv.capability.principal().map(str::to_string) else {
         return Err(Error::Denied(
             "a verdict is a person's word, and this capability names nobody: a door mints the \
              person it authenticated as urn:cap:principal:<iri>, and a host's own root names \
              no one"
-                .to_string(),
+                .into(),
         ));
     };
     if store.is_person(&principal).await? {
         Ok(principal)
     } else {
-        Err(Error::Denied(format!(
-            "<{principal}> is not declared a person by the host, and only a person writes a \
-             verdict: never a model, an agent or a service"
-        )))
+        Err(Error::Denied(
+            format!(
+                "<{principal}> is not declared a person by the host, and only a person writes a \
+                 verdict: never a model, an agent or a service"
+            )
+            .into(),
+        ))
     }
 }
 
@@ -661,9 +665,9 @@ impl VerdictEndpoint {
         let draft = draft_arg(inv)?;
         let face = verdict_face(inv)?;
         if !inv.capability.allows(VERDICT_READ) {
-            return Err(Error::Denied(format!(
-                "reading a verdict takes `{VERDICT_READ}`"
-            )));
+            return Err(Error::Denied(
+                format!("reading a verdict takes `{VERDICT_READ}`").into(),
+            ));
         }
         let Some((verdict, _)) = read_verdict(self.store()?, &draft).await? else {
             return Err(Error::NotFound(format!(

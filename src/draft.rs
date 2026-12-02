@@ -246,10 +246,9 @@ fn named(inv: &Invocation<'_>, kind: &str, scope_of: fn(&str) -> String) -> Resu
         .ok_or_else(|| Error::MissingArgument("n".to_string()))?;
     check_name(kind, n)?;
     if !inv.capability.allows(&scope_of(n)) {
-        return Err(Error::Denied(format!(
-            "reading the {kind} `{n}` takes `{}`",
-            scope_of(n)
-        )));
+        return Err(Error::Denied(
+            format!("reading the {kind} `{n}` takes `{}`", scope_of(n)).into(),
+        ));
     }
     Ok(n.to_string())
 }
@@ -522,9 +521,9 @@ pub(crate) async fn run_draft(
         ("ontology", ontology, ontology_scope(ontology)),
     ] {
         if !inv.capability.allows(&scope) {
-            return Err(Error::Denied(format!(
-                "a draft told the {kind} `{name}` takes `{scope}`"
-            )));
+            return Err(Error::Denied(
+                format!("a draft told the {kind} `{name}` takes `{scope}`").into(),
+            ));
         }
     }
     match inv.source(&iri(&passage.iri)?).await {
