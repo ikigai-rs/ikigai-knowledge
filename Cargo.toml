@@ -2,7 +2,9 @@
 name = "ikigai-knowledge"
 version = "0.1.2"
 edition = "2021"
-rust-version = "1.88"
+# 1.89: ikigai-resolve 0.8.0 (the mount a host composes a peer with, and a dev-dependency of
+# tests/peer.rs) requires it, and no release of it on core 0.5 supports 1.88.
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 description = "Grounded, cited answers over an organization's documents, as ikigai resources: source declarations, lifts, passages, drafts, entities and answers, each a resource under the caller's capability."
 authors = ["Brian Sletten <brian.sletten@gmail.com>"]
