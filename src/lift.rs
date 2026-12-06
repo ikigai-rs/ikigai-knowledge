@@ -298,15 +298,10 @@ fn alias_arg<'a>(inv: &'a Invocation<'_>) -> Result<(&'a str, &'a str, &'a str)>
             ),
         });
     };
-    if d.contains(',') {
-        return Err(Error::InvalidArgument {
-            name: "d".to_string(),
-            detail: format!(
-                "`{d}` holds a comma, which a SPARQL engine reads as two graphs; rename the \
-                 document"
-            ),
-        });
-    }
+    carried(d).map_err(|detail| Error::InvalidArgument {
+        name: "d".to_string(),
+        detail,
+    })?;
     if !inv.capability.allows(&source_scope(source)) {
         return Err(Error::Denied(
             format!(
@@ -317,6 +312,19 @@ fn alias_arg<'a>(inv: &'a Invocation<'_>) -> Result<(&'a str, &'a str, &'a str)>
         ));
     }
     Ok((d, source, id))
+}
+
+/// Whether a document's name can be carried in a sub-request: a SPARQL engine reads
+/// `graph=` as a comma-separated list, so a name with a comma would name a second resource.
+/// The sentence that says why not, when it cannot.
+pub(crate) fn carried(document: &str) -> std::result::Result<(), String> {
+    if document.contains(',') {
+        return Err(format!(
+            "`{document}` holds a comma, which a SPARQL engine reads as two graphs, so it \
+             cannot be lifted; rename the document"
+        ));
+    }
+    Ok(())
 }
 
 /// The RDF media types a lift or a document may answer in, which this crate parses as is.
@@ -332,6 +340,7 @@ fn rdf_media(media: &str) -> Option<&'static str> {
 
 /// Parse RDF answered in `media`, its triples (a quad's graph name dropped).
 fn parse_rdf(bytes: &[u8], media: &'static str, base: &str, what: &str) -> Result<Vec<Triple>> {
+    rdf_bounded(bytes, what)?;
     let failed = |e: String| Error::Endpoint(format!("{what} is not valid {media}: {e}"));
     let mut out = Vec::new();
     match media {
@@ -363,6 +372,89 @@ fn parse_rdf(bytes: &[u8], media: &'static str, base: &str, what: &str) -> Resul
         }
     }
     Ok(out)
+}
+
+/// How deep a nesting of `[`, `(`, `{` and `<<` an RDF answer this crate parses may hold:
+/// a parser recurses on each, so deeper is refused before any parse.
+pub const RDF_DEPTH: usize = 64;
+/// The most bytes of RDF this crate parses from one lift, structure or document.
+pub const RDF_BYTES: usize = 8 * 1024 * 1024;
+
+/// Refuse RDF past [`RDF_BYTES`] or nested past [`RDF_DEPTH`], in words, with an iterative
+/// scan that never recurses. The scan skips strings, IRIs and comments; it may count a
+/// nesting a parser would not, never one less.
+fn rdf_bounded(bytes: &[u8], what: &str) -> Result<()> {
+    if bytes.len() > RDF_BYTES {
+        return Err(Error::Endpoint(format!(
+            "{what} is {} bytes of RDF, more than the {RDF_BYTES} this crate parses: it was \
+             refused, not cut; split the document",
+            bytes.len()
+        )));
+    }
+    let depth = rdf_depth(bytes);
+    if depth > RDF_DEPTH {
+        return Err(Error::Endpoint(format!(
+            "{what} nests its RDF more than {RDF_DEPTH} deep, the most this crate parses: it \
+             was refused before any parse; flatten the structure"
+        )));
+    }
+    Ok(())
+}
+
+/// The deepest nesting of `[`, `(`, `{` and `<<` in Turtle, TriG or N-Triples text,
+/// outside strings, IRIs and comments. Iterative: it never recurses.
+pub(crate) fn rdf_depth(bytes: &[u8]) -> usize {
+    let (mut depth, mut deepest, mut i) = (0usize, 0usize, 0usize);
+    let at = |i: usize| bytes.get(i).copied();
+    while let Some(b) = at(i) {
+        match b {
+            b'#' => {
+                while at(i).is_some_and(|c| c != b'\n' && c != b'\r') {
+                    i += 1;
+                }
+            }
+            b'"' | b'\'' => {
+                let long = at(i + 1) == Some(b) && at(i + 2) == Some(b);
+                i += if long { 3 } else { 1 };
+                while let Some(c) = at(i) {
+                    if c == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if c == b && (!long || (at(i + 1) == Some(b) && at(i + 2) == Some(b))) {
+                        i += if long { 3 } else { 1 };
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            b'<' if at(i + 1) == Some(b'<') => {
+                depth += 1;
+                deepest = deepest.max(depth);
+                i += 2;
+                continue;
+            }
+            b'<' => {
+                while at(i).is_some_and(|c| c != b'>') {
+                    i += 1;
+                }
+            }
+            b'>' if at(i + 1) == Some(b'>') => {
+                depth = depth.saturating_sub(1);
+                i += 2;
+                continue;
+            }
+            b'[' | b'(' | b'{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b']' | b')' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    deepest
 }
 
 /// Refuse a graph past [`LIFT_STATEMENTS`], in words.
@@ -467,6 +559,11 @@ pub(crate) async fn lift_of(
     source: &str,
     config: &SourceConfig,
 ) -> Result<Vec<Triple>> {
+    // Before anything is issued: a name that would read as two graphs reads nothing.
+    carried(document).map_err(|detail| Error::InvalidArgument {
+        name: "d".to_string(),
+        detail,
+    })?;
     let Some(mapping) = &config.mapping else {
         let triples = structure(inv, document, source, config).await?;
         bounded(document, &triples)?;
@@ -810,6 +907,25 @@ pub(crate) struct IngestEndpoint;
 #[async_trait]
 impl Endpoint for IngestEndpoint {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        // Ingest writes, so only Sink runs it: every other verb is refused before anything.
+        if inv.request.verb != Verb::Sink {
+            return Err(Error::Unsupported {
+                verb: Some(inv.request.verb),
+                detail: format!(
+                    "{} is ingest, which only Sink runs; read the source's graph from the \
+                     store, urn:iki:store:graph-construct",
+                    inv.request.target.as_str()
+                ),
+            });
+        }
+        if inv.request.args.contains_key("content") {
+            return Err(Error::InvalidArgument {
+                name: "content".to_string(),
+                detail: "ingest takes no content: it reads the source's documents itself; \
+                         send the Sink with no content"
+                    .to_string(),
+            });
+        }
         let source = inv
             .bindings
             .get("s")
@@ -859,8 +975,14 @@ impl Endpoint for IngestEndpoint {
         let (recorded, recorded_mode) = read_record(inv, &record).await?;
         // What each document states now, lifted under the caller's capability.
         let mut now: BTreeMap<String, Recorded> = BTreeMap::new();
+        let mut left_out = 0;
         for id in &ids {
             let alias = document_iri(source, id);
+            // A name no sub-request can carry is left out, read by nothing, and counted.
+            if carried(&alias).is_err() {
+                left_out += 1;
+                continue;
+            }
             let triples = lift_of(inv, &alias, source, &config).await?;
             if let Some(t) = triples.iter().find(|t| {
                 matches!(t.subject, NamedOrBlankNode::BlankNode(_))
@@ -952,7 +1074,8 @@ impl Endpoint for IngestEndpoint {
         let body = format!(
             "ingest {source}: {documents} {noun} into {graph}, mode {}\n\
              added {added}, replaced {replaced}, removed {removed}, unchanged {unchanged}\n\
-             statements inserted {}, deleted {}\n",
+             statements inserted {}, deleted {}\n\
+             left out {left_out}: a document whose name holds a comma cannot be lifted\n",
             config.mode_name(),
             inserted.len(),
             deleted.len()

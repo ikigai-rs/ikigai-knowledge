@@ -300,7 +300,14 @@ sink   urn:knowledge:graph:source:notes
   with `Denied` before the document is read (`tests/lift.rs` shows the stub lift never ran).
 - **Bounds.** A document's lift, after its mapping, holds at most 10,000 statements
   (`LIFT_STATEMENTS`); past that it is refused, saying it was refused, not cut, and to narrow
-  the mapping.
+  the mapping. Every RDF answer this crate parses (a lift's, the mapping's, or a document that
+  is already RDF) is at most 8 MiB (`RDF_BYTES`) and nests `[`, `(`, `{` and `<<` at most 64
+  deep (`RDF_DEPTH`): an iterative scan refuses it in words before any parse, so no answer
+  can exhaust a parser's stack.
+- **Names a sub-request cannot carry.** A document whose name holds a comma is refused by the
+  lift, typed, before anything is issued: `urn:sparql:construct` reads `graph=` as a
+  comma-separated list, so the name would read a second resource. Ingest leaves such a
+  document out, reads nothing for it, and counts it.
 - **Passages over a lifted document.** When the source declares a lift or a mapping and the
   lift gives blocks with character ranges (a subject with one `oa:start` and one `oa:end`,
   start inclusive, end exclusive, within the text), the chunk list answers those blocks, in
@@ -319,7 +326,12 @@ sink   urn:knowledge:graph:source:notes
   ingest notes: 3 documents into urn:knowledge:graph:source:notes, mode Mirror
   added 0, replaced 1, removed 0, unchanged 2
   statements inserted 2, deleted 2
+  left out 0: a document whose name holds a comma cannot be lifted
   ```
+
+  Only `Sink` runs ingest: `Source`, `Exists`, `Delete` and every other verb on that name are
+  refused `Unsupported` before anything is read, and a `Sink` with `content=` is refused
+  `InvalidArgument`, since ingest reads the source's documents itself.
 
   It writes through `urn:iki:store:graph-update` only, the documents' graph first and the
   record second, so a record that failed to land is redone by the next ingest. **Ingest never

@@ -362,7 +362,8 @@ fn ingest_lifts_each_included_document_and_a_second_ingest_does_nothing() {
         first,
         "ingest notes: 3 documents into urn:knowledge:graph:source:notes, mode Mirror\n\
          added 3, replaced 0, removed 0, unchanged 0\n\
-         statements inserted 13, deleted 0\n",
+         statements inserted 13, deleted 0\n\
+         left out 0: a document whose name holds a comma cannot be lifted\n",
         "{first}"
     );
     let graph = stored(&h, &source_graph("notes"));
@@ -378,7 +379,8 @@ fn ingest_lifts_each_included_document_and_a_second_ingest_does_nothing() {
         second,
         "ingest notes: 3 documents into urn:knowledge:graph:source:notes, mode Mirror\n\
          added 0, replaced 0, removed 0, unchanged 3\n\
-         statements inserted 0, deleted 0\n"
+         statements inserted 0, deleted 0\n\
+         left out 0: a document whose name holds a comma cannot be lifted\n"
     );
     assert_eq!(stored(&h, &source_graph("notes")), graph, "nothing changed");
     // Nothing changed, so every lift was served from the cache.
@@ -568,5 +570,269 @@ fn a_declaration_from_each_released_version_reads_as_before() {
             message.contains("declares no lift") || message.contains("holds no documents"),
             "{version}: {message}"
         );
+    }
+}
+
+// ----------------------------------------------------- only Sink runs ingest (review 1)
+
+#[test]
+fn every_verb_but_sink_on_the_source_graph_is_refused_and_writes_nothing() {
+    let h = host("ingest-verbs");
+    let cap = caller(&h, &[]);
+    for verb in [Verb::Source, Verb::Exists, Verb::Delete] {
+        let err = issue(
+            &h.kernel,
+            Request::new(verb, Iri::parse(source_graph("notes")).expect("an IRI")),
+            &cap,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Unsupported { verb: Some(v), .. } if v == verb),
+            "{verb:?}: {err:?}"
+        );
+        assert!(
+            stored(&h, &source_graph("notes")).is_empty(),
+            "{verb:?} wrote"
+        );
+        assert!(
+            stored(&h, &record_graph("notes")).is_empty(),
+            "{verb:?} wrote"
+        );
+    }
+    assert_eq!(h.lifts.load(Ordering::SeqCst), 0, "nothing was lifted");
+}
+
+#[test]
+fn a_sink_with_content_is_refused_and_writes_nothing() {
+    let h = host("ingest-content");
+    let request = Request::new(
+        Verb::Sink,
+        Iri::parse(source_graph("notes")).expect("an IRI"),
+    )
+    .with_arg(
+        "content",
+        ikigai_core::ArgRef::Inline(b"<urn:x:a> <urn:x:p> <urn:x:o> .".to_vec()),
+    );
+    let err = issue(&h.kernel, request, &caller(&h, &[])).unwrap_err();
+    assert!(
+        matches!(&err, Error::InvalidArgument { name, .. } if name == "content"),
+        "{err:?}"
+    );
+    assert!(stored(&h, &source_graph("notes")).is_empty());
+}
+
+// ------------------------------------- a name with a comma reads nothing else (review 1)
+
+/// A document base that serves names as spelled: its listing names `a.txt` and
+/// `a.txt,urn:test:secret.txt`.
+struct CommaBase;
+
+#[async_trait]
+impl Endpoint for CommaBase {
+    async fn invoke(&self, inv: &Invocation<'_>) -> ikigai_core::Result<Representation> {
+        let target = inv.request.target.as_str();
+        if target == "urn:test:base" {
+            return Ok(Representation::new(
+                ReprType::new("text/uri-list"),
+                b"a.txt\na.txt,urn:test:secret.txt\n".to_vec(),
+            ));
+        }
+        if inv.request.args.contains_key("as") {
+            return Err(Error::Endpoint("a file has no listing".to_string()));
+        }
+        Ok(Representation::new(
+            ReprType::new("text/plain"),
+            format!("{target}\n").into_bytes(),
+        ))
+    }
+
+    fn describe(&self) -> Description {
+        Description::new("comma-base").verb(Verb::Source)
+    }
+}
+
+/// The second resource a comma would name: it counts its reads.
+struct Secret(Arc<AtomicUsize>);
+
+#[async_trait]
+impl Endpoint for Secret {
+    async fn invoke(&self, _inv: &Invocation<'_>) -> ikigai_core::Result<Representation> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(Representation::new(
+            ReprType::new("text/turtle"),
+            b"<urn:test:secret> <urn:test:is> \"secret\" .\n".to_vec(),
+        ))
+    }
+
+    fn describe(&self) -> Description {
+        Description::new("secret").verb(Verb::Source)
+    }
+}
+
+#[test]
+fn a_document_name_with_a_comma_is_left_out_and_reads_no_second_resource() {
+    let scratch = Scratch::new("ingest-comma");
+    scratch.declare(
+        "notes",
+        "@prefix knowledge: <https://ikigai-rs.dev/ns/knowledge#> .
+<> knowledge:documentBase <urn:test:base/> ;
+   knowledge:lift <urn:test:lift> ;
+   knowledge:mapping <urn:test:mapping> .
+",
+    );
+    let secret = Arc::new(AtomicUsize::new(0));
+    let stubs = EndpointSpace::new()
+        .bind(
+            UriTemplate::parse("urn:test:lift").unwrap(),
+            StubLift(Arc::new(AtomicUsize::new(0))),
+        )
+        .bind(
+            UriTemplate::parse("urn:test:mapping").unwrap(),
+            StubMapping(MAPPING.to_string()),
+        )
+        .bind(UriTemplate::parse("urn:test:base").unwrap(), CommaBase)
+        .bind(
+            UriTemplate::parse("urn:test:base/{name}").unwrap(),
+            CommaBase,
+        )
+        .bind(
+            UriTemplate::parse("urn:test:secret.txt").unwrap(),
+            Secret(secret.clone()),
+        );
+    let store = ikigai_store::DurableStore::in_memory().expect("a store");
+    let spaces: Vec<Arc<dyn Space>> = vec![
+        Arc::new(ikigai_knowledge::space()),
+        Arc::new(mount(&scratch)),
+        Arc::new(ikigai_store::space(store)),
+        Arc::new(ikigai_sparql::space()),
+        Arc::new(stubs),
+    ];
+    let kernel = Kernel::new(Arc::new(Fallback::new(spaces)));
+    let answer = issue(
+        &kernel,
+        Request::new(
+            Verb::Sink,
+            Iri::parse(source_graph("notes")).expect("an IRI"),
+        ),
+        &Capability::root(),
+    )
+    .map(|r| text(&r))
+    .expect("ingest");
+    assert!(answer.contains("1 document into"), "{answer}");
+    assert!(answer.contains("left out 1"), "{answer}");
+    assert_eq!(
+        secret.load(Ordering::SeqCst),
+        0,
+        "the second resource was read"
+    );
+    // And the lift of such a name is refused, typed, before anything is read.
+    let err = issue(
+        &kernel,
+        request(
+            Verb::Source,
+            &lift_iri(&document_iri("notes", "a.txt,urn:test:secret.txt")),
+            &[],
+        ),
+        &Capability::root(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument { .. }), "{err:?}");
+    assert_eq!(secret.load(Ordering::SeqCst), 0);
+}
+
+// ------------------------------------------- deep RDF is refused, never parsed (review 1)
+
+/// The deep case runs in a child process on a 2 MiB thread, so an overflow fails the
+/// parent's assertion instead of aborting the suite.
+#[test]
+fn deeply_nested_rdf_is_refused_before_any_parse_on_a_small_stack() {
+    if std::env::var_os("IKIGAI_KNOWLEDGE_DEEP_CHILD").is_some() {
+        let child = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(deep_case)
+            .unwrap();
+        child.join().unwrap();
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "deeply_nested_rdf_is_refused_before_any_parse_on_a_small_stack",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("IKIGAI_KNOWLEDGE_DEEP_CHILD", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("deep refused"),
+        "the child failed: {stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn deep_case() {
+    let scratch = Scratch::new("lift-deep");
+    scratch.declare(
+        "docs",
+        "<> <https://ikigai-rs.dev/ns/knowledge#documentBase> <urn:knowledge:file:path:docs/> .\n",
+    );
+    let n = 20_000;
+    let deep = format!(
+        "<urn:x:a> <urn:x:p> {}<urn:x:s> <urn:x:p> <urn:x:o>{} .\n",
+        "<<( ".repeat(n),
+        " )>>".repeat(n)
+    );
+    write(&scratch, "docs/deep.ttl", &deep);
+    let kernel = kernel(&scratch);
+    let cap = Capability::scoped([
+        source_scope("docs"),
+        format!("urn:cap:fs:read:{}", scratch.knowledge().display()),
+    ]);
+    let d = document_iri("docs", "deep.ttl");
+    let err = issue(&kernel, request(Verb::Source, &lift_iri(&d), &[]), &cap).unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains("nests its RDF more than 64 deep"),
+        "{message}"
+    );
+    println!("deep refused");
+}
+
+#[test]
+fn the_depth_scan_skips_strings_iris_and_comments_and_refuses_one_past_the_bound() {
+    let scratch = Scratch::new("lift-shallow");
+    scratch.declare(
+        "docs",
+        "<> <https://ikigai-rs.dev/ns/knowledge#documentBase> <urn:knowledge:file:path:docs/> .\n",
+    );
+    // Brackets in a comment, an IRI and strings count for nothing.
+    let shallow =
+        "# ((((( [[[[\n<urn:a(((> <urn:p> \"((([[[\" , '''(((''' , [ <urn:q> ( 1 2 ) ] .\n";
+    write(&scratch, "docs/s.ttl", shallow);
+    let kernel = kernel(&scratch);
+    let cap = Capability::scoped([
+        source_scope("docs"),
+        format!("urn:cap:fs:read:{}", scratch.knowledge().display()),
+    ]);
+    let d = document_iri("docs", "s.ttl");
+    issue(&kernel, request(Verb::Source, &lift_iri(&d), &[]), &cap)
+        .expect("a shallow document parses");
+    let bound = ikigai_knowledge::RDF_DEPTH;
+    for (name, depth, refused) in [("at.ttl", bound, false), ("over.ttl", bound + 1, true)] {
+        let nested = format!(
+            "<urn:x:a> <urn:x:p> {}<urn:x:o>{} .\n",
+            "( ".repeat(depth),
+            " )".repeat(depth)
+        );
+        write(&scratch, &format!("docs/{name}"), &nested);
+        let d = document_iri("docs", name);
+        let answer = issue(&kernel, request(Verb::Source, &lift_iri(&d), &[]), &cap);
+        match (answer, refused) {
+            (Err(e), true) => assert!(e.to_string().contains("nests its RDF"), "{e}"),
+            (Ok(_), false) => {}
+            (answer, _) => panic!("{name}: {answer:?}"),
+        }
     }
 }
