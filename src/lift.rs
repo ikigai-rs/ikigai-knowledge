@@ -777,43 +777,137 @@ async fn documents(
     Ok(found)
 }
 
-/// A document as the record holds it: its revision and its statements.
-#[derive(Default, Clone, PartialEq)]
+/// A document as the record holds it: its revision and its statements, and the record's own
+/// statements about it as read, which are what a later write deletes.
+#[derive(Default, Clone)]
 struct Recorded {
+    /// Every revision the record states for it: one, unless a run stopped midway.
+    revisions: BTreeSet<String>,
+    statements: BTreeSet<String>,
+    lines: BTreeSet<String>,
+}
+
+impl Recorded {
+    /// The one revision the record states, or `None` when the document is pending: a run
+    /// stopped between naming its statements and settling them.
+    fn revision(&self) -> Option<&str> {
+        match self.revisions.iter().collect::<Vec<_>>().as_slice() {
+            [one] if !one.is_empty() => Some(one.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// A document as it is now: its revision and its lift's statements.
+struct Current {
     revision: String,
     statements: BTreeSet<String>,
 }
+
+/// The revision a pending document is recorded with: no revision matches it.
+const PENDING: &str = "";
 
 /// The statements as N-Triples lines, without their final ` .`.
 fn lines(triples: &[Triple]) -> BTreeSet<String> {
     triples.iter().map(|t| t.to_string()).collect()
 }
 
-/// Read the record graph: each document's revision and statements, by its alias.
-/// And the mode statement it holds, if any.
+/// The most raw bytes of N-Triples one `knowledge:statements` literal of the record holds: a
+/// document's statements are split across as many as they need.
+const RECORD_CHUNK_BYTES: usize = 64 * 1024;
+/// The most bytes one update ingest sends the store: under ikigai-store's 1 MiB bound on
+/// SPARQL text, with room for the update's own words.
+pub const UPDATE_BYTES: usize = 512 * 1024;
+/// How many revision statements one read of the record takes.
+const RECORD_PAGE_REVISIONS: usize = 2_000;
+/// How many `knowledge:statements` literals one read of the record takes: at most
+/// [`RECORD_CHUNK_BYTES`] each, so a page stays well under the store's 16 MiB answer bound.
+const RECORD_PAGE_CHUNKS: usize = 64;
+
+/// The record's statements about `alias` at `revision` stating `statements`.
+fn record_lines(alias: &str, revision: &str, statements: &BTreeSet<String>) -> BTreeSet<String> {
+    let subject = NamedNode::new_unchecked(alias);
+    let literal = |text: &str| {
+        Triple::new(
+            subject.clone(),
+            NamedNode::new_unchecked(STATEMENTS),
+            Literal::new_simple_literal(text),
+        )
+        .to_string()
+    };
+    let mut out = BTreeSet::new();
+    out.insert(
+        Triple::new(
+            subject.clone(),
+            NamedNode::new_unchecked(REVISION),
+            Literal::new_simple_literal(revision),
+        )
+        .to_string(),
+    );
+    let mut chunk = String::new();
+    for s in statements {
+        if !chunk.is_empty() && chunk.len() + s.len() + 3 > RECORD_CHUNK_BYTES {
+            out.insert(literal(&chunk));
+            chunk.clear();
+        }
+        chunk.push_str(s);
+        chunk.push_str(" .\n");
+    }
+    if !chunk.is_empty() {
+        out.insert(literal(&chunk));
+    }
+    out
+}
+
+/// Every statement of `graph` with `predicate`, read in pages of `page`, in a stable order.
+async fn read_paged(
+    inv: &Invocation<'_>,
+    graph: &str,
+    predicate: &str,
+    page: usize,
+) -> Result<Vec<Triple>> {
+    let mut out = Vec::new();
+    for offset in (0..).map(|n: usize| n * page) {
+        let query = format!(
+            "CONSTRUCT {{ ?s <{predicate}> ?o }} WHERE {{ ?s <{predicate}> ?o }} \
+             ORDER BY ?s ?o LIMIT {page} OFFSET {offset}"
+        );
+        let triples = match crate::graph::construct(inv, &[graph.to_string()], &query).await {
+            Ok(t) => t,
+            Err(Error::NotFound(_)) => Vec::new(),
+            Err(Error::Unresolved(_)) => {
+                return Err(Error::NotFound(
+                    "no store answers urn:iki:store:graph-construct in this kernel; a host \
+                     ingests by binding ikigai-store beside this space"
+                        .to_string(),
+                ))
+            }
+            Err(e) => return Err(e),
+        };
+        let last = triples.len() < page;
+        out.extend(triples);
+        if last {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Read the record graph in bounded pieces: each document's revisions and statements, by
+/// its alias, and the mode statements it holds.
 async fn read_record(
     inv: &Invocation<'_>,
     record: &str,
-) -> Result<(BTreeMap<String, Recorded>, Option<String>)> {
-    let query = "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }";
-    let triples =
-        match crate::graph::construct(inv, &[record.to_string()], query).await {
-            Ok(t) => t,
-            Err(Error::NotFound(_)) => Vec::new(),
-            Err(Error::Unresolved(_)) => return Err(Error::NotFound(
-                "no store answers urn:iki:store:graph-construct in this kernel; a host ingests \
-                 by binding ikigai-store beside this space"
-                    .to_string(),
-            )),
-            Err(e) => return Err(e),
-        };
+) -> Result<(BTreeMap<String, Recorded>, BTreeSet<String>)> {
     let mut out: BTreeMap<String, Recorded> = BTreeMap::new();
-    let mut mode = None;
-    for t in triples {
-        if t.predicate.as_str() == MODE {
-            mode = Some(t.to_string());
-            continue;
-        }
+    let modes = read_paged(inv, record, MODE, RECORD_PAGE_REVISIONS)
+        .await?
+        .iter()
+        .map(|t| t.to_string())
+        .collect();
+    let revisions = read_paged(inv, record, REVISION, RECORD_PAGE_REVISIONS).await?;
+    let chunks = read_paged(inv, record, STATEMENTS, RECORD_PAGE_CHUNKS).await?;
+    for t in revisions.iter().chain(&chunks) {
         let (NamedOrBlankNode::NamedNode(s), Term::Literal(l)) = (&t.subject, &t.object) else {
             continue;
         };
@@ -821,75 +915,57 @@ async fn read_record(
             continue;
         }
         let entry = out.entry(s.as_str().to_string()).or_default();
-        match t.predicate.as_str() {
-            REVISION => entry.revision = l.value().to_string(),
-            STATEMENTS => {
-                entry.statements = l
-                    .value()
+        entry.lines.insert(t.to_string());
+        if t.predicate.as_str() == REVISION {
+            entry.revisions.insert(l.value().to_string());
+        } else {
+            entry.statements.extend(
+                l.value()
                     .lines()
                     .map(|line| line.trim().trim_end_matches(" .").to_string())
-                    .filter(|line| !line.is_empty())
-                    .collect()
-            }
-            _ => {}
+                    .filter(|line| !line.is_empty()),
+            );
         }
     }
-    Ok((out, mode))
+    Ok((out, modes))
 }
 
-/// The record statements of one document.
-fn record_lines(alias: &str, recorded: &Recorded) -> Vec<String> {
-    let subject = NamedNode::new_unchecked(alias);
-    let statements: String = recorded
-        .statements
-        .iter()
-        .map(|s| format!("{s} .\n"))
-        .collect();
-    vec![
-        Triple::new(
-            subject.clone(),
-            NamedNode::new_unchecked(REVISION),
-            Literal::new_simple_literal(&recorded.revision),
-        )
-        .to_string(),
-        Triple::new(
-            subject,
-            NamedNode::new_unchecked(STATEMENTS),
-            Literal::new_simple_literal(statements),
-        )
-        .to_string(),
-    ]
-}
-
-/// One `DELETE DATA` and one `INSERT DATA` on `graph` through ikigai-store's narrow door,
-/// skipped when both are empty.
+/// `DELETE DATA` then `INSERT DATA` on `graph` through ikigai-store's narrow door, in as many
+/// updates as keep each under [`UPDATE_BYTES`]; nothing sent when both are empty.
 async fn update(
     inv: &Invocation<'_>,
     graph: &str,
     delete: &BTreeSet<String>,
     insert: &BTreeSet<String>,
 ) -> Result<()> {
-    if delete.is_empty() && insert.is_empty() {
-        return Ok(());
+    for (verb, set) in [("DELETE", delete), ("INSERT", insert)] {
+        let mut batch = String::new();
+        let mut pending = set.iter().peekable();
+        while let Some(s) = pending.next() {
+            batch.push_str(s);
+            batch.push_str(" .\n");
+            let full = pending
+                .peek()
+                .is_none_or(|next| batch.len() + next.len() + 3 > UPDATE_BYTES);
+            if full {
+                send(
+                    inv,
+                    graph,
+                    &format!("{verb} DATA {{ GRAPH <{graph}> {{\n{batch}}} }}"),
+                )
+                .await?;
+                batch.clear();
+            }
+        }
     }
-    let block =
-        |set: &BTreeSet<String>| -> String { set.iter().map(|s| format!("{s} .\n")).collect() };
-    let mut parts = Vec::new();
-    if !delete.is_empty() {
-        parts.push(format!(
-            "DELETE DATA {{ GRAPH <{graph}> {{\n{}}} }}",
-            block(delete)
-        ));
-    }
-    if !insert.is_empty() {
-        parts.push(format!(
-            "INSERT DATA {{ GRAPH <{graph}> {{\n{}}} }}",
-            block(insert)
-        ));
-    }
+    Ok(())
+}
+
+/// One update of `graph` through ikigai-store's narrow door.
+async fn send(inv: &Invocation<'_>, graph: &str, update: &str) -> Result<()> {
     let request = Request::new(Verb::Sink, iri("urn:iki:store:graph-update")?)
         .with_arg("graph", ArgRef::Inline(graph.as_bytes().to_vec()))
-        .with_arg("content", ArgRef::Inline(parts.join(" ;\n").into_bytes()));
+        .with_arg("content", ArgRef::Inline(update.as_bytes().to_vec()));
     match inv.issue(request).await {
         Ok(_) => Ok(()),
         Err(Error::Unresolved(_)) => Err(Error::NotFound(
@@ -972,9 +1048,9 @@ impl Endpoint for IngestEndpoint {
             read_mapping(inv, source, mapping).await?;
         }
         let ids = documents(inv, source, &base, &config.include).await?;
-        let (recorded, recorded_mode) = read_record(inv, &record).await?;
+        let (recorded, recorded_modes) = read_record(inv, &record).await?;
         // What each document states now, lifted under the caller's capability.
-        let mut now: BTreeMap<String, Recorded> = BTreeMap::new();
+        let mut now: BTreeMap<String, Current> = BTreeMap::new();
         let mut left_out = 0;
         for id in &ids {
             let alias = document_iri(source, id);
@@ -1002,7 +1078,7 @@ impl Endpoint for IngestEndpoint {
             );
             now.insert(
                 alias,
-                Recorded {
+                Current {
                     revision,
                     statements: lines(&triples),
                 },
@@ -1011,32 +1087,49 @@ impl Endpoint for IngestEndpoint {
         let (mut added, mut replaced, mut removed, mut unchanged) = (0, 0, 0, 0);
         let mut deleted: BTreeSet<String> = BTreeSet::new();
         let mut inserted: BTreeSet<String> = BTreeSet::new();
-        let mut record_delete: BTreeSet<String> = BTreeSet::new();
-        let mut record_insert: BTreeSet<String> = BTreeSet::new();
+        // The record's three steps: name the pending documents' statements, old and new;
+        // settle them; forget the documents that are gone.
+        let mut pend_insert: BTreeSet<String> = BTreeSet::new();
+        let mut pend_delete: BTreeSet<String> = BTreeSet::new();
+        let mut settle_insert: BTreeSet<String> = BTreeSet::new();
+        let mut settle_delete: BTreeSet<String> = BTreeSet::new();
+        let mut forget: BTreeSet<String> = BTreeSet::new();
         // What some current document states: never deleted, whoever stated it before.
         let stated: BTreeSet<&String> = now.values().flat_map(|r| &r.statements).collect();
         for (alias, current) in &now {
-            match recorded.get(alias) {
-                Some(before) if before == current => unchanged += 1,
-                before => {
-                    if before.is_some() {
-                        replaced += 1;
-                    } else {
-                        added += 1;
-                    }
-                    let old = before.cloned().unwrap_or_default();
-                    for s in old.statements.difference(&current.statements) {
-                        if !stated.contains(s) {
-                            deleted.insert(s.clone());
-                        }
-                    }
-                    inserted.extend(current.statements.difference(&old.statements).cloned());
-                    if before.is_some() {
-                        record_delete.extend(record_lines(alias, &old));
-                    }
-                    record_insert.extend(record_lines(alias, current));
+            let before = recorded.get(alias);
+            let settled = before.and_then(Recorded::revision);
+            if settled == Some(current.revision.as_str())
+                && before.is_some_and(|b| b.statements == current.statements)
+            {
+                unchanged += 1;
+                continue;
+            }
+            if before.is_some() {
+                replaced += 1;
+            } else {
+                added += 1;
+            }
+            let old = before.cloned().unwrap_or_default();
+            for s in old.statements.difference(&current.statements) {
+                if !stated.contains(s) {
+                    deleted.insert(s.clone());
                 }
             }
+            if settled.is_some() {
+                inserted.extend(current.statements.difference(&old.statements).cloned());
+            } else {
+                // Pending, or new: what a stopped run inserted is not known, so all of it.
+                inserted.extend(current.statements.iter().cloned());
+            }
+            let named: BTreeSet<String> =
+                old.statements.union(&current.statements).cloned().collect();
+            let pending = record_lines(alias, PENDING, &named);
+            let settled = record_lines(alias, &current.revision, &current.statements);
+            settle_delete.extend(pending.difference(&settled).cloned());
+            pend_delete.extend(old.lines.difference(&pending).cloned());
+            pend_insert.extend(pending);
+            settle_insert.extend(settled);
         }
         for (alias, before) in &recorded {
             if now.contains_key(alias) {
@@ -1048,7 +1141,7 @@ impl Endpoint for IngestEndpoint {
                     deleted.insert(s.clone());
                 }
             }
-            record_delete.extend(record_lines(alias, before));
+            forget.extend(before.lines.iter().cloned());
         }
         // The mode is recorded on the source's own IRI, and answered below.
         let mode = Triple::new(
@@ -1057,14 +1150,35 @@ impl Endpoint for IngestEndpoint {
             NamedNode::new_unchecked(config.mode),
         )
         .to_string();
-        if recorded_mode.as_ref() != Some(&mode) {
-            record_delete.extend(recorded_mode);
-            record_insert.insert(mode);
+        let stale_modes: BTreeSet<String> = recorded_modes
+            .iter()
+            .filter(|m| **m != mode)
+            .cloned()
+            .collect();
+        if !recorded_modes.contains(&mode) {
+            settle_insert.insert(mode);
         }
-        // The documents' graph first, then the record: a record that failed to land leaves
-        // a revision that differs, so the next ingest redoes exactly that document.
+        // In an order from which the next ingest recovers wherever this one stops, so the
+        // documents' graph never holds a statement the record does not name:
+        // 1. the record names each changed document's old and new statements, pending, so
+        //    its revision matches nothing and the next ingest redoes it whole;
+        // 2. the documents' graph: what no current document states is deleted, what one
+        //    states inserted;
+        // 3. the record settles each changed document at its revision, then forgets each
+        //    document that is gone.
+        // Every step is written in updates under UPDATE_BYTES, inserts before deletes in the
+        // record, so a stop between two updates leaves a document pending, never unnamed.
+        update(inv, &record, &BTreeSet::new(), &pend_insert).await?;
+        update(inv, &record, &pend_delete, &BTreeSet::new()).await?;
         update(inv, &graph, &deleted, &inserted).await?;
-        update(inv, &record, &record_delete, &record_insert).await?;
+        update(inv, &record, &BTreeSet::new(), &settle_insert).await?;
+        let settle_delete: BTreeSet<String> = settle_delete
+            .difference(&settle_insert)
+            .cloned()
+            .chain(stale_modes)
+            .collect();
+        update(inv, &record, &settle_delete, &BTreeSet::new()).await?;
+        update(inv, &record, &forget, &BTreeSet::new()).await?;
         let documents = now.len();
         let noun = if documents == 1 {
             "document"

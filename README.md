@@ -333,8 +333,15 @@ sink   urn:knowledge:graph:source:notes
   refused `Unsupported` before anything is read, and a `Sink` with `content=` is refused
   `InvalidArgument`, since ingest reads the source's documents itself.
 
-  It writes through `urn:iki:store:graph-update` only, the documents' graph first and the
-  record second, so a record that failed to land is redone by the next ingest. **Ingest never
+  It writes through `urn:iki:store:graph-update` only, in updates of at most 512 KiB
+  (`UPDATE_BYTES`, under the store's 1 MiB bound on SPARQL text), and reads the record in
+  bounded pages, so 5,000 documents of five statements ingest, and so do their removals
+  (`tests/ingest_scale.rs`). The order lets the next ingest repair a run stopped at any
+  update: the record first names each changed document's old and new statements as pending,
+  then the documents' graph is written, then the record settles each document at its revision
+  and forgets each document that is gone. A stopped run never leaves a statement in the graph
+  that the record does not name, and a pending document is redone whole by the next ingest
+  (the test stops a run at every one of its updates, then runs clean). **Ingest never
   writes a file**: `mode` is recorded (on the source's own IRI in the record) and answered here, and enforced by whatever writes. A
   lift with a blank node (which no later ingest could remove exactly), a base that does not
   end in `/`, or more than 10,000 documents (`INGEST_DOCUMENTS`) is refused with nothing
