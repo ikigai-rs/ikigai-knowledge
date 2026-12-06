@@ -301,9 +301,13 @@ sink   urn:knowledge:graph:source:notes
 - **Bounds.** A document's lift, after its mapping, holds at most 10,000 statements
   (`LIFT_STATEMENTS`); past that it is refused, saying it was refused, not cut, and to narrow
   the mapping. Every RDF answer this crate parses (a lift's, the mapping's, or a document that
-  is already RDF) is at most 8 MiB (`RDF_BYTES`) and nests `[`, `(`, `{` and `<<` at most 64
-  deep (`RDF_DEPTH`): an iterative scan refuses it in words before any parse, so no answer
-  can exhaust a parser's stack.
+  is already RDF), and every source declaration, is at most 8 MiB (`RDF_BYTES`) and nests
+  RDF 1.2 triple terms (`<<( … )>>`, `<< … >>`) at most 64 deep, counted once per `<<`
+  (`RDF_DEPTH`, ikigai-rdf's `MAX_TURTLE_NESTING`, the same number as ikigai-store's SPARQL
+  nesting bound). ikigai-rdf's `check_turtle_nesting`, the ecosystem's one scan, refuses it in
+  words before any parse, and every parse here stops at the parser's first error, as that
+  scan requires, so no answer can exhaust a parser's stack. Blank-node lists and collections
+  are not counted: oxttl parses them without recursion.
 - **Names a sub-request cannot carry.** A document whose name holds a comma is refused by the
   lift, typed, before anything is issued: `urn:sparql:construct` reads `graph=` as a
   comma-separated list, so the name would read a second resource. Ingest leaves such a

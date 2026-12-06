@@ -740,9 +740,73 @@ fn a_document_name_with_a_comma_is_left_out_and_reads_no_second_resource() {
     assert_eq!(secret.load(Ordering::SeqCst), 0);
 }
 
-// ------------------------------------------- deep RDF is refused, never parsed (review 1)
+// ------------------------------------------- deep RDF is refused, never parsed (reviews 1, 2)
 
-/// The deep case runs in a child process on a 2 MiB thread, so an overflow fails the
+/// `n` levels of `<<( <urn:x:s> <urn:x:p> … )>>`, the object of one statement.
+fn nested(n: usize) -> String {
+    format!(
+        "{}<urn:x:o>{}",
+        "<<( <urn:x:s> <urn:x:p> ".repeat(n),
+        " )>>".repeat(n)
+    )
+}
+
+/// Each document a 20,000-deep triple term that a scan reading the text wrong would miss.
+/// The three escapes aborted the process (a stack overflow) at 6cfadd3, where the private scan
+/// did not read a `\` outside a string as a prefixed name's escape; the `after-` ones put the
+/// depth AFTER each construct the scan must skip, each holding the byte that would hide the
+/// rest of the line (`'`, `"`, `#`) if it were read as code.
+fn deep_documents() -> Vec<(&'static str, String)> {
+    let n = 20_000;
+    let deep = nested(n);
+    let prefix = "@prefix ex: <urn:x:> .\n";
+    vec![
+        ("plain.ttl", format!("<urn:x:a> <urn:x:p> {deep} .\n")),
+        (
+            "escaped-hash.ttl",
+            format!("{prefix}ex:a\\#b <urn:x:p> {deep} .\n"),
+        ),
+        (
+            "escaped-quote.ttl",
+            format!("{prefix}ex:a\\'b <urn:x:p> {deep} .\n"),
+        ),
+        (
+            "escaped-paren.ttl",
+            format!(
+                "{prefix}<urn:x:a> <urn:x:p> {}<urn:x:o>{} .\n",
+                "<<( ex:x\\)\\) <urn:x:p> ".repeat(n),
+                " )>>".repeat(n)
+            ),
+        ),
+        (
+            "after-comment.ttl",
+            format!("# don't \"\n<urn:x:a> <urn:x:p> {deep} .\n"),
+        ),
+        (
+            "after-string.ttl",
+            format!("<urn:x:a> <urn:x:q> \"a # ' b\" ; <urn:x:p> {deep} .\n"),
+        ),
+        (
+            "after-single.ttl",
+            format!("<urn:x:a> <urn:x:q> 'a \" # b' ; <urn:x:p> {deep} .\n"),
+        ),
+        (
+            "after-long.ttl",
+            format!("<urn:x:a> <urn:x:q> '''it's \"q\" # ''' ; <urn:x:p> {deep} .\n"),
+        ),
+        (
+            "after-long-double.ttl",
+            format!("<urn:x:a> <urn:x:q> \"\"\"it's \"q\" # \"\"\" ; <urn:x:p> {deep} .\n"),
+        ),
+        ("after-iri.ttl", format!("<urn:x:a#'> <urn:x:p> {deep} .\n")),
+        (
+            "after-escape-in-string.ttl",
+            format!("<urn:x:a> <urn:x:q> \"a \\\" ' # b\" ; <urn:x:p> {deep} .\n"),
+        ),
+    ]
+}
+
+/// The deep cases run in a child process on a 2 MiB thread, so an overflow fails the
 /// parent's assertion instead of aborting the suite.
 #[test]
 fn deeply_nested_rdf_is_refused_before_any_parse_on_a_small_stack() {
@@ -765,11 +829,16 @@ fn deeply_nested_rdf_is_refused_before_any_parse_on_a_small_stack() {
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success() && stdout.contains("deep refused"),
-        "the child failed: {stdout}\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let mut names: Vec<&str> = deep_documents().iter().map(|(n, _)| *n).collect();
+    names.push("the declaration");
+    for name in names {
+        assert!(
+            out.status.success() && stdout.contains(&format!("deep refused: {name}\n")),
+            "the child failed at {name} ({:?}): {stdout}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 fn deep_case() {
@@ -778,26 +847,43 @@ fn deep_case() {
         "docs",
         "<> <https://ikigai-rs.dev/ns/knowledge#documentBase> <urn:knowledge:file:path:docs/> .\n",
     );
-    let n = 20_000;
-    let deep = format!(
-        "<urn:x:a> <urn:x:p> {}<urn:x:s> <urn:x:p> <urn:x:o>{} .\n",
-        "<<( ".repeat(n),
-        " )>>".repeat(n)
+    // A declaration nested as deep: the source's own Turtle goes through the same scan.
+    scratch.declare(
+        "deepdecl",
+        &format!(
+            "<> <https://ikigai-rs.dev/ns/knowledge#documentBase> <urn:knowledge:file:path:docs/> .\n\
+             <urn:x:a> <urn:x:p> {} .\n",
+            nested(20_000)
+        ),
     );
-    write(&scratch, "docs/deep.ttl", &deep);
+    let documents = deep_documents();
+    for (name, text) in &documents {
+        write(&scratch, &format!("docs/{name}"), text);
+    }
     let kernel = kernel(&scratch);
     let cap = Capability::scoped([
         source_scope("docs"),
+        source_scope("deepdecl"),
         format!("urn:cap:fs:read:{}", scratch.knowledge().display()),
     ]);
-    let d = document_iri("docs", "deep.ttl");
+    for (name, _) in &documents {
+        let d = document_iri("docs", name);
+        let err = issue(&kernel, request(Verb::Source, &lift_iri(&d), &[]), &cap).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("nests its RDF triple terms more than 64 deep"),
+            "{name}: {message}"
+        );
+        println!("deep refused: {name}");
+    }
+    let d = document_iri("deepdecl", "plain.ttl");
     let err = issue(&kernel, request(Verb::Source, &lift_iri(&d), &[]), &cap).unwrap_err();
     let message = err.to_string();
     assert!(
-        message.contains("nests its RDF more than 64 deep"),
-        "{message}"
+        message.contains("knowledge/source/deepdecl.ttl nests its RDF triple terms"),
+        "the declaration: {message}"
     );
-    println!("deep refused");
+    println!("deep refused: the declaration");
 }
 
 #[test]
@@ -807,10 +893,11 @@ fn the_depth_scan_skips_strings_iris_and_comments_and_refuses_one_past_the_bound
         "docs",
         "<> <https://ikigai-rs.dev/ns/knowledge#documentBase> <urn:knowledge:file:path:docs/> .\n",
     );
-    // Brackets in a comment, an IRI and strings count for nothing.
+    // `<<` in a comment, an IRI and strings counts for nothing.
+    let opens = "<<( ".repeat(100);
     let shallow =
-        "# ((((( [[[[\n<urn:a(((> <urn:p> \"((([[[\" , '''(((''' , [ <urn:q> ( 1 2 ) ] .\n";
-    write(&scratch, "docs/s.ttl", shallow);
+        format!("# {opens}\n<urn:a> <urn:p> \"{opens}\" , '''{opens}''' , [ <urn:q> ( 1 2 ) ] .\n");
+    write(&scratch, "docs/s.ttl", &shallow);
     let kernel = kernel(&scratch);
     let cap = Capability::scoped([
         source_scope("docs"),
@@ -819,20 +906,70 @@ fn the_depth_scan_skips_strings_iris_and_comments_and_refuses_one_past_the_bound
     let d = document_iri("docs", "s.ttl");
     issue(&kernel, request(Verb::Source, &lift_iri(&d), &[]), &cap)
         .expect("a shallow document parses");
+    // The bound counts each `<<` once: 64 triple terms are read, 65 refused. Blank-node
+    // lists and collections are not counted (oxttl parses them with an explicit stack).
     let bound = ikigai_knowledge::RDF_DEPTH;
-    for (name, depth, refused) in [("at.ttl", bound, false), ("over.ttl", bound + 1, true)] {
-        let nested = format!(
-            "<urn:x:a> <urn:x:p> {}<urn:x:o>{} .\n",
-            "( ".repeat(depth),
-            " )".repeat(depth)
-        );
-        write(&scratch, &format!("docs/{name}"), &nested);
+    assert_eq!(bound, 64);
+    let lists = format!(
+        "<urn:x:a> <urn:x:p> {}<urn:x:o>{} .\n",
+        "( [ <urn:x:q> ".repeat(100),
+        " ] )".repeat(100)
+    );
+    for (name, text, refused) in [
+        (
+            "at.ttl",
+            format!("<urn:x:a> <urn:x:p> {} .\n", nested(bound)),
+            false,
+        ),
+        (
+            "over.ttl",
+            format!("<urn:x:a> <urn:x:p> {} .\n", nested(bound + 1)),
+            true,
+        ),
+        ("lists.ttl", lists, false),
+    ] {
+        write(&scratch, &format!("docs/{name}"), &text);
         let d = document_iri("docs", name);
         let answer = issue(&kernel, request(Verb::Source, &lift_iri(&d), &[]), &cap);
         match (answer, refused) {
-            (Err(e), true) => assert!(e.to_string().contains("nests its RDF"), "{e}"),
+            (Err(e), true) => assert!(e.to_string().contains("nests its RDF triple terms"), "{e}"),
             (Ok(_), false) => {}
             (answer, _) => panic!("{name}: {answer:?}"),
         }
     }
+}
+
+#[test]
+fn rdf_just_over_the_byte_bound_is_refused_in_words() {
+    let scratch = Scratch::new("lift-bytes");
+    scratch.declare(
+        "docs",
+        "<> <https://ikigai-rs.dev/ns/knowledge#documentBase> <urn:knowledge:file:path:docs/> .\n",
+    );
+    let bound = ikigai_knowledge::RDF_BYTES;
+    // One statement whose literal fills the file to exactly the bound, and one byte more.
+    let head = "<urn:x:a> <urn:x:p> \"";
+    let tail = "\" .\n";
+    let fill = |size: usize| format!("{head}{}{tail}", "x".repeat(size - head.len() - tail.len()));
+    write(&scratch, "docs/at.ttl", &fill(bound));
+    write(&scratch, "docs/over.ttl", &fill(bound + 1));
+    let kernel = kernel(&scratch);
+    let cap = Capability::scoped([
+        source_scope("docs"),
+        format!("urn:cap:fs:read:{}", scratch.knowledge().display()),
+    ]);
+    let lifted = |name: &str| {
+        let d = document_iri("docs", name);
+        issue(&kernel, request(Verb::Source, &lift_iri(&d), &[]), &cap)
+    };
+    let at = lifted("at.ttl");
+    assert!(at.is_ok(), "{:?}", at.map(|_| ()));
+    let err = lifted("over.ttl").unwrap_err().to_string();
+    assert!(
+        err.contains(&format!(
+            "{} bytes of RDF, more than the {bound}",
+            bound + 1
+        )),
+        "{err}"
+    );
 }

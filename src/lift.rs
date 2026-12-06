@@ -374,16 +374,22 @@ fn parse_rdf(bytes: &[u8], media: &'static str, base: &str, what: &str) -> Resul
     Ok(out)
 }
 
-/// How deep a nesting of `[`, `(`, `{` and `<<` an RDF answer this crate parses may hold:
-/// a parser recurses on each, so deeper is refused before any parse.
-pub const RDF_DEPTH: usize = 64;
+/// How deep RDF this crate parses may nest RDF 1.2 triple terms and reified triples
+/// (`<<( … )>>`, `<< … >>`), counted once per `<<`: the ecosystem's one bound,
+/// `ikigai_rdf::MAX_TURTLE_NESTING`, the same number as ikigai-store's SPARQL nesting bound.
+/// oxttl copies a triple term recursively, once per level; `[`, `(` and `{` it parses with an
+/// explicit stack, so they are not counted.
+pub const RDF_DEPTH: usize = ikigai_rdf::MAX_TURTLE_NESTING;
 /// The most bytes of RDF this crate parses from one lift, structure or document.
 pub const RDF_BYTES: usize = 8 * 1024 * 1024;
 
-/// Refuse RDF past [`RDF_BYTES`] or nested past [`RDF_DEPTH`], in words, with an iterative
-/// scan that never recurses. The scan skips strings, IRIs and comments; it may count a
-/// nesting a parser would not, never one less.
-fn rdf_bounded(bytes: &[u8], what: &str) -> Result<()> {
+/// Refuse RDF past [`RDF_BYTES`] or nesting triple terms past [`RDF_DEPTH`], in words, before
+/// any parse. The depth is `ikigai_rdf::check_turtle_nesting`, the ecosystem's one scan, which
+/// reads the text the way oxttl's lexer does (strings, IRIs, comments and `\`-escapes outside a
+/// string, such as a prefixed name's `ex:a\#b`). Its contract: every parse after it stops at
+/// the parser's FIRST error, which every parse in this crate does (`?` in the loop, or a
+/// collected `Result`).
+pub(crate) fn rdf_bounded(bytes: &[u8], what: &str) -> Result<()> {
     if bytes.len() > RDF_BYTES {
         return Err(Error::Endpoint(format!(
             "{what} is {} bytes of RDF, more than the {RDF_BYTES} this crate parses: it was \
@@ -391,70 +397,14 @@ fn rdf_bounded(bytes: &[u8], what: &str) -> Result<()> {
             bytes.len()
         )));
     }
-    let depth = rdf_depth(bytes);
-    if depth > RDF_DEPTH {
+    // The scan decides only on ASCII bytes, so a lossy decode reads the same.
+    if ikigai_rdf::check_turtle_nesting(&String::from_utf8_lossy(bytes), "rdf").is_err() {
         return Err(Error::Endpoint(format!(
-            "{what} nests its RDF more than {RDF_DEPTH} deep, the most this crate parses: it \
-             was refused before any parse; flatten the structure"
+            "{what} nests its RDF triple terms more than {RDF_DEPTH} deep, the most this crate \
+             parses: it was refused before any parse; flatten the structure"
         )));
     }
     Ok(())
-}
-
-/// The deepest nesting of `[`, `(`, `{` and `<<` in Turtle, TriG or N-Triples text,
-/// outside strings, IRIs and comments. Iterative: it never recurses.
-pub(crate) fn rdf_depth(bytes: &[u8]) -> usize {
-    let (mut depth, mut deepest, mut i) = (0usize, 0usize, 0usize);
-    let at = |i: usize| bytes.get(i).copied();
-    while let Some(b) = at(i) {
-        match b {
-            b'#' => {
-                while at(i).is_some_and(|c| c != b'\n' && c != b'\r') {
-                    i += 1;
-                }
-            }
-            b'"' | b'\'' => {
-                let long = at(i + 1) == Some(b) && at(i + 2) == Some(b);
-                i += if long { 3 } else { 1 };
-                while let Some(c) = at(i) {
-                    if c == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if c == b && (!long || (at(i + 1) == Some(b) && at(i + 2) == Some(b))) {
-                        i += if long { 3 } else { 1 };
-                        break;
-                    }
-                    i += 1;
-                }
-                continue;
-            }
-            b'<' if at(i + 1) == Some(b'<') => {
-                depth += 1;
-                deepest = deepest.max(depth);
-                i += 2;
-                continue;
-            }
-            b'<' => {
-                while at(i).is_some_and(|c| c != b'>') {
-                    i += 1;
-                }
-            }
-            b'>' if at(i + 1) == Some(b'>') => {
-                depth = depth.saturating_sub(1);
-                i += 2;
-                continue;
-            }
-            b'[' | b'(' | b'{' => {
-                depth += 1;
-                deepest = deepest.max(depth);
-            }
-            b']' | b')' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        i += 1;
-    }
-    deepest
 }
 
 /// Refuse a graph past [`LIFT_STATEMENTS`], in words.

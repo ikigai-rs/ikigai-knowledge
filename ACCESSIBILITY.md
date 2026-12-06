@@ -181,7 +181,8 @@ words, the tests pin those lines exactly, and this file says what has not been t
   binds); any verb but `Sink` on the source graph (`Unsupported`, saying only Sink runs
   ingest); a `Sink` with `content=` (`InvalidArgument` naming `content`, saying ingest takes
   none); a document name with a comma (`InvalidArgument`, saying a SPARQL engine reads it as
-  two graphs and to rename the document); RDF past 8 MiB or nested past 64 (refused, saying it
+  two graphs and to rename the document); RDF, a declaration included, past 8 MiB or nesting
+  triple terms past 64 (refused, saying it
   was refused, not cut, or refused before any parse).
 - **Self-description**: the endpoint's title, summary and argument summary, which a catalog, an
   MCP tool list or a person reading Meta sees.

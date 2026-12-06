@@ -480,6 +480,7 @@ struct Declaration {
 impl Declaration {
     fn parse(name: &str, bytes: &[u8]) -> Result<Declaration> {
         let base = source_iri(name);
+        lift::rdf_bounded(bytes, &format!("knowledge/source/{name}.ttl"))?;
         let mut parser = TurtleParser::new()
             .with_base_iri(base.as_str())
             .map_err(|e| Error::Endpoint(format!("source `{name}`: {e}")))?
@@ -588,6 +589,7 @@ pub(crate) async fn read_turtle(
         }
         Err(e) => return Err(e),
     };
+    lift::rdf_bounded(&repr.bytes, &format!("{what}: {path}"))?;
     let mut parser = TurtleParser::new()
         .with_base_iri(base)
         .map_err(|e| Error::Endpoint(format!("{what}: {e}")))?
