@@ -757,6 +757,16 @@ struct Current {
 /// The revision a pending document is recorded with: no revision matches it.
 const PENDING: &str = "";
 
+/// The record's line that marks `alias` pending: its revision, [`PENDING`].
+fn pending_marker(alias: &str) -> String {
+    Triple::new(
+        NamedNode::new_unchecked(alias),
+        NamedNode::new_unchecked(REVISION),
+        Literal::new_simple_literal(PENDING),
+    )
+    .to_string()
+}
+
 /// The statements as N-Triples lines, without their final ` .`.
 fn lines(triples: &[Triple]) -> BTreeSet<String> {
     triples.iter().map(|t| t.to_string()).collect()
@@ -1044,6 +1054,10 @@ impl Endpoint for IngestEndpoint {
         let mut settle_insert: BTreeSet<String> = BTreeSet::new();
         let mut settle_delete: BTreeSet<String> = BTreeSet::new();
         let mut forget: BTreeSet<String> = BTreeSet::new();
+        // Each changed or removed document's pending marker: written alone before anything
+        // else and deleted alone after everything else, so while any of its other lines is
+        // in flux the record says it is pending.
+        let mut mark: BTreeSet<String> = BTreeSet::new();
         // What some current document states: never deleted, whoever stated it before.
         let stated: BTreeSet<&String> = now.values().flat_map(|r| &r.statements).collect();
         for (alias, current) in &now {
@@ -1074,12 +1088,20 @@ impl Endpoint for IngestEndpoint {
             }
             let named: BTreeSet<String> =
                 old.statements.union(&current.statements).cloned().collect();
-            let pending = record_lines(alias, PENDING, &named);
+            let marker = pending_marker(alias);
+            let mut pending = record_lines(alias, PENDING, &named);
+            pending.remove(&marker);
             let settled = record_lines(alias, &current.revision, &current.statements);
             settle_delete.extend(pending.difference(&settled).cloned());
-            pend_delete.extend(old.lines.difference(&pending).cloned());
+            pend_delete.extend(
+                old.lines
+                    .iter()
+                    .filter(|l| !pending.contains(*l) && **l != marker)
+                    .cloned(),
+            );
             pend_insert.extend(pending);
             settle_insert.extend(settled);
+            mark.insert(marker);
         }
         for (alias, before) in &recorded {
             if now.contains_key(alias) {
@@ -1091,7 +1113,11 @@ impl Endpoint for IngestEndpoint {
                     deleted.insert(s.clone());
                 }
             }
-            forget.extend(before.lines.iter().cloned());
+            // Marked pending first, so a stop after the graph's delete and a file put back
+            // re-inserts the document's statements rather than reading it as unchanged.
+            let marker = pending_marker(alias);
+            forget.extend(before.lines.iter().filter(|l| **l != marker).cloned());
+            mark.insert(marker);
         }
         // The mode is recorded on the source's own IRI, and answered below.
         let mode = Triple::new(
@@ -1108,16 +1134,20 @@ impl Endpoint for IngestEndpoint {
         if !recorded_modes.contains(&mode) {
             settle_insert.insert(mode);
         }
-        // In an order from which the next ingest recovers wherever this one stops, so the
-        // documents' graph never holds a statement the record does not name:
-        // 1. the record names each changed document's old and new statements, pending, so
-        //    its revision matches nothing and the next ingest redoes it whole;
+        // In an order from which the next ingest recovers wherever this one stops, followed
+        // by any change to the files, so the documents' graph never holds a statement the
+        // record does not name, and a document is pending from before its first change to
+        // after its last:
+        // 0. each changed or removed document's pending marker, alone;
+        // 1. the record names each changed document's old and new statements;
         // 2. the documents' graph: what no current document states is deleted, what one
         //    states inserted;
         // 3. the record settles each changed document at its revision, then forgets each
-        //    document that is gone.
-        // Every step is written in updates under UPDATE_BYTES, inserts before deletes in the
-        // record, so a stop between two updates leaves a document pending, never unnamed.
+        //    document that is gone;
+        // 4. the pending markers, alone, last.
+        // Every step is written in updates under UPDATE_BYTES. While a document's marker
+        // stands its revision matches nothing, so the next ingest redoes it whole.
+        update(inv, &record, &BTreeSet::new(), &mark).await?;
         update(inv, &record, &BTreeSet::new(), &pend_insert).await?;
         update(inv, &record, &pend_delete, &BTreeSet::new()).await?;
         update(inv, &graph, &deleted, &inserted).await?;
@@ -1129,6 +1159,7 @@ impl Endpoint for IngestEndpoint {
             .collect();
         update(inv, &record, &settle_delete, &BTreeSet::new()).await?;
         update(inv, &record, &forget, &BTreeSet::new()).await?;
+        update(inv, &record, &mark, &BTreeSet::new()).await?;
         let documents = now.len();
         let noun = if documents == 1 {
             "document"

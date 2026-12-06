@@ -291,3 +291,98 @@ fn an_ingest_stopped_at_any_update_is_repaired_by_the_next() {
         );
     }
 }
+
+/// Twelve statements of about 60 KB each, all its own, so every phase of a run that changes
+/// it takes several updates of the store.
+fn big(id: &str, version: usize) -> String {
+    (0..12)
+        .map(|n| {
+            let fill = "x".repeat(60_000);
+            format!("<urn:test:doc:{id}> <urn:test:p{n}> \"{id} {n} v{version} {fill}\" .\n")
+        })
+        .collect()
+}
+
+fn put_text(h: &Host, id: &str, text: &str) {
+    std::fs::write(h.scratch.knowledge().join(format!("docs/{id}")), text).unwrap();
+    h.kernel
+        .cut(format!("{}docs/{id}", ikigai_knowledge::FILE_PREFIX).as_str());
+    h.kernel
+        .cut(format!("{}docs", ikigai_knowledge::FILE_PREFIX).as_str());
+}
+
+/// What every document on disk states, sorted: the graph a clean ingest must leave.
+fn on_disk(h: &Host) -> Vec<String> {
+    let mut lines = Vec::new();
+    for entry in std::fs::read_dir(h.scratch.knowledge().join("docs")).unwrap() {
+        let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        lines.extend(text.lines().map(str::to_string));
+    }
+    lines.sort();
+    lines
+}
+
+/// After a stop at ANY update of a run whose phases each take several updates, followed by
+/// ANY change to the files (none, a revert, another edit, a removed document back, a new one
+/// gone, all of them), one clean run leaves the graph equal to what the files state, and the
+/// run after it changes nothing (review 2, B: at 6cfadd3 a removed document put back, and a
+/// revert after a stop in the settle phase, were each left short for good).
+#[test]
+fn an_ingest_of_big_documents_stopped_at_any_update_then_any_change_is_repaired_by_one_run() {
+    let setup = |tag: &str| {
+        let h = host(tag);
+        for id in ["a.ttl", "b.ttl", "c.ttl"] {
+            put_text(&h, id, &big(id, 0));
+        }
+        ingest(&h).unwrap();
+        put_text(&h, "a.ttl", &big("a.ttl", 1));
+        remove(&h, "b.ttl");
+        put_text(&h, "d.ttl", &big("d.ttl", 0));
+        h
+    };
+    let total = {
+        let h = setup("ingest-big-count");
+        let before = h.calls.load(Ordering::SeqCst);
+        ingest(&h).unwrap();
+        h.calls.load(Ordering::SeqCst) - before
+    };
+    assert!(total >= 12, "every phase takes several updates: {total}");
+    type Change = fn(&Host);
+    let changes: [(&str, Change); 6] = [
+        ("the same files", |_| {}),
+        ("a reverted", |h| put_text(h, "a.ttl", &big("a.ttl", 0))),
+        ("a edited again", |h| put_text(h, "a.ttl", &big("a.ttl", 2))),
+        ("b back", |h| put_text(h, "b.ttl", &big("b.ttl", 0))),
+        ("d gone", |h| remove(h, "d.ttl")),
+        ("all of them", |h| {
+            put_text(h, "a.ttl", &big("a.ttl", 0));
+            put_text(h, "b.ttl", &big("b.ttl", 0));
+            remove(h, "d.ttl");
+        }),
+    ];
+    for stop in 1..=total {
+        for (what, change) in &changes {
+            let h = setup("ingest-big-stop");
+            h.fail_at
+                .store(h.calls.load(Ordering::SeqCst) + stop, Ordering::SeqCst);
+            let err = ingest(&h).unwrap_err();
+            assert!(err.to_string().contains("stopped by the test"), "{stop}: {err}");
+            h.fail_at.store(0, Ordering::SeqCst);
+            change(&h);
+            ingest(&h).unwrap();
+            let graph = stored(&h, &source_graph("docs"));
+            assert!(
+                graph == on_disk(&h),
+                "stop {stop}, {what}: the graph holds {} statements, the files {}",
+                graph.len(),
+                on_disk(&h).len()
+            );
+            let again = ingest(&h).unwrap();
+            assert!(
+                again.contains("added 0, replaced 0, removed 0")
+                    && again.contains("inserted 0, deleted 0"),
+                "stop {stop}, {what}: {again}"
+            );
+        }
+    }
+}
