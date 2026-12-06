@@ -270,7 +270,7 @@ fn entity_arg(inv: &Invocation<'_>) -> Result<NamedNode> {
 }
 
 /// The face a graph answer takes: Turtle by default, or N-Triples.
-fn graph_face(inv: &Invocation<'_>, what: &str) -> Result<&'static str> {
+pub(crate) fn graph_face(inv: &Invocation<'_>, what: &str) -> Result<&'static str> {
     let Ok(asked) = inv.inline_str("as") else {
         return Ok(TURTLE);
     };
@@ -299,7 +299,7 @@ pub(crate) fn truncated(inv: &Invocation<'_>) -> Result<Triple> {
 }
 
 /// The triples in a stable order, written in `media`.
-fn write_graph(mut triples: Vec<Triple>, media: &'static str) -> Result<Representation> {
+pub(crate) fn write_graph(mut triples: Vec<Triple>, media: &'static str) -> Result<Representation> {
     triples.sort_by_key(|t| t.to_string());
     triples.dedup();
     let bytes = if media == NTRIPLES {
@@ -327,7 +327,7 @@ fn corpus_input() -> ArgSpec {
         .class(XSD_STRING)
 }
 
-fn as_input() -> ArgSpec {
+pub(crate) fn as_input() -> ArgSpec {
     ArgSpec::new("as")
         .summary("the face: text/turtle (the default) or application/n-triples")
         .class(XSD_STRING)

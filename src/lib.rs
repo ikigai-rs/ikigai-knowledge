@@ -111,6 +111,7 @@ use std::collections::BTreeMap;
 mod document;
 mod draft;
 mod graph;
+mod lift;
 mod passage;
 mod revision;
 mod trail;
@@ -127,6 +128,12 @@ pub use graph::{
     ENTITY_ID, ENTITY_PREFIX, ENTITY_STATEMENTS, ENTITY_TEMPLATE, GRAPH_ID, GRAPH_PREFIX,
     GRAPH_TEMPLATE, MAX_DEPTH, MAX_NODES, NEIGHBORHOOD_ID, NEIGHBORHOOD_PREFIX,
     NEIGHBORHOOD_TEMPLATE, STORE_GRAPH_READ, STORE_GRAPH_READ_PREFIX, TRUNCATED,
+};
+pub use lift::{
+    glob_matches, lift_iri, record_graph, source_graph, INCLUDE, INGEST_DOCUMENTS, INGEST_ID,
+    INGEST_PREFIX, INGEST_TEMPLATE, LIFT, LIFT_ID, LIFT_PREFIX, LIFT_STATEMENTS, LIFT_TEMPLATE,
+    MAPPING, MIRROR, MODE, READ, RECORD_PREFIX, SEED, SPARQL_CONSTRUCT, STORE_GRAPH_WRITE,
+    STORE_GRAPH_WRITE_PREFIX, STRUCTURE_ID, STRUCTURE_PREFIX, STRUCTURE_TEMPLATE,
 };
 pub use passage::{
     chunk, chunking_scope, passage_iri, CHUNKING_ID, CHUNKING_PREFIX, CHUNKING_READ,
@@ -242,6 +249,18 @@ fn build(verdicts: Option<std::sync::Arc<dyn VerdictStore>>) -> EndpointSpace {
         .bind(
             UriTemplate::parse(DOCUMENT_TEMPLATE).expect("DOCUMENT_TEMPLATE is a valid template"),
             document::DocumentEndpoint,
+        )
+        .bind(
+            UriTemplate::parse(STRUCTURE_TEMPLATE).expect("STRUCTURE_TEMPLATE is a valid template"),
+            lift::StructureEndpoint,
+        )
+        .bind(
+            UriTemplate::parse(LIFT_TEMPLATE).expect("LIFT_TEMPLATE is a valid template"),
+            lift::LiftEndpoint,
+        )
+        .bind(
+            UriTemplate::parse(INGEST_TEMPLATE).expect("INGEST_TEMPLATE is a valid template"),
+            lift::IngestEndpoint,
         )
         .bind(
             UriTemplate::parse(CHUNKING_TEMPLATE).expect("CHUNKING_TEMPLATE is a valid template"),

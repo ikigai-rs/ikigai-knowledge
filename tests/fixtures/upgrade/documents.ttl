@@ -1,0 +1,6 @@
+# A source that holds documents, as the README wrote it after 0.1.2 (knowledge:documentBase,
+# unreleased until this version): no lift, no mapping, no include, no mode.
+@prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix knowledge: <https://ikigai-rs.dev/ns/knowledge#> .
+<> dcterms:title "Our docs" ;
+   knowledge:documentBase <urn:knowledge:file:path:docs/> .

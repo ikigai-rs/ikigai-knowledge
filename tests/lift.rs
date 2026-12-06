@@ -1,0 +1,572 @@
+//! A source declares its lift, its mapping, its include and its mode; a document is lifted
+//! and mapped under the caller's capability, and ingest keeps the store's copy in step
+//! (ledger #4800).
+//!
+//! The lift here is a STUB bound at `urn:test:lift`: it answers one block per non-blank
+//! line of the document it is given (`src=`), with the line's character range, plus one
+//! statement every document shares. Nothing about any document format is in the crate or
+//! in this test. The mapping is a stub too, at `urn:test:mapping`, whose text is a SPARQL
+//! CONSTRUCT that ikigai-sparql runs at `urn:sparql:construct`, as a host binds it.
+
+mod common;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use common::*;
+use ikigai_core::{
+    Capability, Description, Endpoint, EndpointSpace, Error, Fallback, Invocation, Iri, Kernel,
+    ReprType, Representation, Request, Space, UriTemplate, Verb,
+};
+use ikigai_knowledge::{
+    document_iri, lift_iri, record_graph, source_graph, source_scope, CHUNK_PREFIX,
+    STORE_GRAPH_WRITE_PREFIX,
+};
+
+const LIFT_SCOPE: &str = "urn:cap:test:lift";
+const MAPPING_SCOPE: &str = "urn:cap:test:mapping";
+const DECLARATION: &str = "@prefix knowledge: <https://ikigai-rs.dev/ns/knowledge#> .
+<> knowledge:documentBase <urn:knowledge:file:path:notes/> ;
+   knowledge:lift <urn:test:lift> ;
+   knowledge:mapping <urn:test:mapping> ;
+   knowledge:include \"**/*.txt\" ;
+   knowledge:mode knowledge:Mirror .
+";
+/// The mapping: each block's line becomes its `dcterms:description`, its range kept, and
+/// the shared statement kept as is. The stub's own `urn:test:line` never reaches the lift.
+const MAPPING: &str = "PREFIX oa: <http://www.w3.org/ns/oa#>
+CONSTRUCT {
+  ?b <http://purl.org/dc/terms/description> ?line ; oa:start ?s ; oa:end ?e .
+  <urn:test:corpus> <urn:test:has> ?shared .
+} WHERE {
+  { ?b <urn:test:line> ?line ; oa:start ?s ; oa:end ?e . }
+  UNION { <urn:test:corpus> <urn:test:has> ?shared . }
+}";
+
+/// The stub lift: one block per non-blank line of `src=`, and one shared statement.
+struct StubLift(Arc<AtomicUsize>);
+
+#[async_trait]
+impl Endpoint for StubLift {
+    async fn invoke(&self, inv: &Invocation<'_>) -> ikigai_core::Result<Representation> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let src = inv.inline_str("src")?.to_string();
+        let text = String::from_utf8(
+            inv.source(&Iri::parse(src.clone()).expect("an IRI"))
+                .await?
+                .bytes
+                .to_vec(),
+        )
+        .expect("UTF-8");
+        let mut out = String::from("<urn:test:corpus> <urn:test:has> \"shared\" .\n");
+        let mut at = 0;
+        for (n, line) in text.split_inclusive('\n').enumerate() {
+            let body = line.trim_end_matches('\n');
+            let length = body.chars().count();
+            if !body.trim().is_empty() {
+                out.push_str(&format!(
+                    "<{src}#line-{n}> <urn:test:line> \"{body}\" ; \
+                     <http://www.w3.org/ns/oa#start> {at} ; <http://www.w3.org/ns/oa#end> {} .\n",
+                    at + length
+                ));
+            }
+            at += line.chars().count();
+        }
+        Ok(Representation::new(ReprType::new("text/turtle"), out.into_bytes()).cacheable())
+    }
+
+    fn describe(&self) -> Description {
+        Description::new("stub-lift")
+            .verb(Verb::Source)
+            .requires(LIFT_SCOPE)
+            .requires("urn:cap:fs:read:*")
+            .output("text/turtle")
+    }
+}
+
+/// The stub mapping: the query's text.
+struct StubMapping(String);
+
+#[async_trait]
+impl Endpoint for StubMapping {
+    async fn invoke(&self, _inv: &Invocation<'_>) -> ikigai_core::Result<Representation> {
+        Ok(Representation::new(
+            ReprType::new("application/sparql-query"),
+            self.0.clone().into_bytes(),
+        )
+        .cacheable())
+    }
+
+    fn describe(&self) -> Description {
+        Description::new("stub-mapping")
+            .verb(Verb::Source)
+            .requires(MAPPING_SCOPE)
+            .output("application/sparql-query")
+    }
+}
+
+struct Host {
+    scratch: Scratch,
+    kernel: Kernel,
+    lifts: Arc<AtomicUsize>,
+}
+
+fn host_with(tag: &str, mapping: &str) -> Host {
+    let scratch = Scratch::new(tag);
+    scratch.declare("notes", DECLARATION);
+    write(&scratch, "notes/a.txt", "Alpha one.\n\nAlpha two.\n");
+    write(&scratch, "notes/b.txt", "Beta one.\n");
+    write(&scratch, "notes/sub/c.txt", "Gamma.\n");
+    write(&scratch, "notes/skip.md", "Not included.\n");
+    let lifts = Arc::new(AtomicUsize::new(0));
+    let stubs = EndpointSpace::new()
+        .bind(
+            UriTemplate::parse("urn:test:lift").unwrap(),
+            StubLift(lifts.clone()),
+        )
+        .bind(
+            UriTemplate::parse("urn:test:mapping").unwrap(),
+            StubMapping(mapping.to_string()),
+        );
+    let store = ikigai_store::DurableStore::in_memory().expect("a store");
+    let spaces: Vec<Arc<dyn Space>> = vec![
+        Arc::new(ikigai_knowledge::space()),
+        Arc::new(mount(&scratch)),
+        Arc::new(ikigai_store::space(store)),
+        Arc::new(ikigai_sparql::space()),
+        Arc::new(stubs),
+    ];
+    let kernel = Kernel::new(Arc::new(Fallback::new(spaces)));
+    Host {
+        scratch,
+        kernel,
+        lifts,
+    }
+}
+
+fn host(tag: &str) -> Host {
+    host_with(tag, MAPPING)
+}
+
+fn write(scratch: &Scratch, path: &str, text: &str) {
+    let file = scratch.knowledge().join(path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, text).unwrap();
+}
+
+/// Everything ingest and the reads below take, less `without`.
+fn caller(h: &Host, without: &[&str]) -> Capability {
+    let graph = source_graph("notes");
+    let record = record_graph("notes");
+    let scopes = [
+        source_scope("notes"),
+        format!("urn:cap:fs:read:{}", h.scratch.knowledge().display()),
+        LIFT_SCOPE.to_string(),
+        MAPPING_SCOPE.to_string(),
+        format!("{STORE_GRAPH_WRITE_PREFIX}{graph}"),
+        format!("{STORE_GRAPH_WRITE_PREFIX}{record}"),
+        ikigai_store::cap_read_graph(&graph),
+        ikigai_store::cap_read_graph(&record),
+        ikigai_knowledge::chunking_scope("prose"),
+    ];
+    Capability::scoped(
+        scopes
+            .into_iter()
+            .filter(|s| !without.contains(&s.as_str())),
+    )
+}
+
+fn ingest(h: &Host, cap: &Capability) -> Result<String, Error> {
+    issue(
+        &h.kernel,
+        Request::new(
+            Verb::Sink,
+            Iri::parse(source_graph("notes")).expect("an IRI"),
+        ),
+        cap,
+    )
+    .map(|r| text(&r))
+}
+
+fn lift(h: &Host, id: &str, cap: &Capability) -> Result<String, Error> {
+    let iri = lift_iri(&document_iri("notes", id));
+    issue(
+        &h.kernel,
+        request(Verb::Source, &iri, &[("as", "application/n-triples")]),
+        cap,
+    )
+    .map(|r| text(&r))
+}
+
+/// The source's graph in the store, sorted N-Triples lines.
+fn stored(h: &Host, graph: &str) -> Vec<String> {
+    let repr = issue(
+        &h.kernel,
+        request(
+            Verb::Source,
+            "urn:iki:store:graph-construct",
+            &[
+                ("graph", graph),
+                ("query", "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }"),
+                ("as", "application/n-triples"),
+            ],
+        ),
+        &Capability::root(),
+    )
+    .expect("the store's graph");
+    let mut lines: Vec<String> = text(&repr).lines().map(str::to_string).collect();
+    lines.sort();
+    lines
+}
+
+fn edit(h: &Host, path: &str, text: &str) {
+    write(&h.scratch, path, text);
+    h.kernel
+        .cut(format!("{}{path}", ikigai_knowledge::FILE_PREFIX).as_str());
+}
+
+fn described(lines: &[String], words: &str) -> bool {
+    lines
+        .iter()
+        .any(|l| l.contains("<http://purl.org/dc/terms/description>") && l.contains(words))
+}
+
+// ------------------------------------------------------------------------------ the lift
+
+#[test]
+fn a_document_is_lifted_by_the_declared_lift_and_mapped() {
+    let h = host("lift-mapped");
+    let lifted = lift(&h, "a.txt", &caller(&h, &[])).unwrap();
+    let alias = document_iri("notes", "a.txt");
+    assert!(
+        lifted.contains(&format!(
+            "<{alias}#line-0> <http://purl.org/dc/terms/description> \"Alpha one.\""
+        )),
+        "{lifted}"
+    );
+    assert!(lifted.contains(&format!(
+        "<{alias}#line-2> <http://www.w3.org/ns/oa#start> \"12\""
+    )));
+    // The mapping is what the lift answers: the stub's own predicate is gone.
+    assert!(!lifted.contains("urn:test:line"), "{lifted}");
+    // Turtle is the default face.
+    let turtle = issue(
+        &h.kernel,
+        request(Verb::Source, &lift_iri(&alias), &[]),
+        &caller(&h, &[]),
+    )
+    .unwrap();
+    assert_eq!(turtle.repr_type.media_type, "text/turtle");
+}
+
+#[test]
+fn a_caller_without_the_lifts_scope_is_refused_before_the_document_is_read() {
+    let h = host("lift-no-lift-scope");
+    let err = lift(&h, "a.txt", &caller(&h, &[LIFT_SCOPE])).unwrap_err();
+    assert!(matches!(err, Error::Denied(_)), "{err:?}");
+    assert_eq!(h.lifts.load(Ordering::SeqCst), 0, "the lift never ran");
+    // The same caller with the scope is served: the refusal was the scope.
+    assert!(lift(&h, "a.txt", &caller(&h, &[])).is_ok());
+}
+
+#[test]
+fn a_caller_without_the_mappings_scope_is_refused_before_the_document_is_read() {
+    let h = host("lift-no-mapping-scope");
+    let err = lift(&h, "a.txt", &caller(&h, &[MAPPING_SCOPE])).unwrap_err();
+    assert!(matches!(err, Error::Denied(_)), "{err:?}");
+    assert_eq!(h.lifts.load(Ordering::SeqCst), 0, "the lift never ran");
+    let err = ingest(&h, &caller(&h, &[MAPPING_SCOPE])).unwrap_err();
+    assert!(matches!(err, Error::Denied(_)), "{err:?}");
+    assert_eq!(h.lifts.load(Ordering::SeqCst), 0, "ingest lifted nothing");
+}
+
+#[test]
+fn a_caller_without_the_source_is_refused_typed() {
+    let h = host("lift-no-source");
+    let cap = caller(&h, &[&source_scope("notes")]);
+    assert!(matches!(lift(&h, "a.txt", &cap), Err(Error::Denied(_))));
+    assert!(matches!(ingest(&h, &cap), Err(Error::Denied(_))));
+    assert_eq!(h.lifts.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_mappings_output_past_the_cap_is_refused_in_words() {
+    // Every block times 10,000 values: past the cap of 10,000 statements per document.
+    let values: String = (0..10_000).map(|n| format!("{n} ")).collect();
+    let mapping = format!(
+        "CONSTRUCT {{ ?b <urn:test:n> ?n }} WHERE {{ ?b <urn:test:line> ?l . VALUES ?n {{ {values}}} }}"
+    );
+    let h = host_with("lift-cap", &mapping);
+    let err = lift(&h, "a.txt", &caller(&h, &[])).unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains("more than 10000 statements") && message.contains("refused, not cut"),
+        "{message}"
+    );
+}
+
+// --------------------------------------------------------------------------- passages
+
+#[test]
+fn a_lifted_documents_passages_are_its_blocks() {
+    let h = host("lift-chunk");
+    write(
+        &h.scratch,
+        "chunking/prose.ttl",
+        "<> <https://ikigai-rs.dev/ns/knowledge#maxCharacters> 1000 .\n",
+    );
+    let alias = document_iri("notes", "a.txt");
+    let list = issue(
+        &h.kernel,
+        request(
+            Verb::Source,
+            &format!("{CHUNK_PREFIX}{alias}:chunking:prose"),
+            &[],
+        ),
+        &caller(&h, &[]),
+    )
+    .map(|r| text(&r))
+    .unwrap();
+    // Under the paragraph rule at 1000 characters this would be ONE passage, 0-22; the
+    // lift's blocks are its two lines.
+    assert_eq!(
+        list,
+        format!(
+            "{}\n{}\n",
+            ikigai_knowledge::passage_iri(&alias, 0, 10),
+            ikigai_knowledge::passage_iri(&alias, 12, 22)
+        )
+    );
+    let second = issue(
+        &h.kernel,
+        request(
+            Verb::Source,
+            &ikigai_knowledge::passage_iri(&alias, 12, 22),
+            &[],
+        ),
+        &caller(&h, &[]),
+    )
+    .unwrap();
+    assert_eq!(text(&second), "Alpha two.");
+}
+
+// ----------------------------------------------------------------------------- ingest
+
+#[test]
+fn ingest_lifts_each_included_document_and_a_second_ingest_does_nothing() {
+    let h = host("ingest-twice");
+    let cap = caller(&h, &[]);
+    let first = ingest(&h, &cap).unwrap();
+    assert_eq!(
+        first,
+        "ingest notes: 3 documents into urn:knowledge:graph:source:notes, mode Mirror\n\
+         added 3, replaced 0, removed 0, unchanged 0\n\
+         statements inserted 13, deleted 0\n",
+        "{first}"
+    );
+    let graph = stored(&h, &source_graph("notes"));
+    assert!(described(&graph, "Alpha two."), "{graph:?}");
+    assert!(described(&graph, "Gamma."), "sub/c.txt is under the base");
+    assert!(
+        !graph.iter().any(|l| l.contains("skip.md")),
+        "include takes *.txt only"
+    );
+    let lifts = h.lifts.load(Ordering::SeqCst);
+    let second = ingest(&h, &cap).unwrap();
+    assert_eq!(
+        second,
+        "ingest notes: 3 documents into urn:knowledge:graph:source:notes, mode Mirror\n\
+         added 0, replaced 0, removed 0, unchanged 3\n\
+         statements inserted 0, deleted 0\n"
+    );
+    assert_eq!(stored(&h, &source_graph("notes")), graph, "nothing changed");
+    // Nothing changed, so every lift was served from the cache.
+    assert_eq!(h.lifts.load(Ordering::SeqCst), lifts);
+    // Ingest never writes a file.
+    assert_eq!(
+        std::fs::read_to_string(h.scratch.knowledge().join("notes/a.txt")).unwrap(),
+        "Alpha one.\n\nAlpha two.\n"
+    );
+}
+
+#[test]
+fn a_changed_document_has_exactly_its_own_triples_replaced() {
+    let h = host("ingest-changed");
+    let cap = caller(&h, &[]);
+    ingest(&h, &cap).unwrap();
+    let before = stored(&h, &source_graph("notes"));
+    edit(&h, "notes/b.txt", "Beta rewritten.\n");
+    let answer = ingest(&h, &cap).unwrap();
+    assert!(
+        answer.contains("added 0, replaced 1, removed 0, unchanged 2")
+            // b's one block keeps its start: its line and its end are what changed.
+            && answer.contains("statements inserted 2, deleted 2"),
+        "{answer}"
+    );
+    let after = stored(&h, &source_graph("notes"));
+    assert!(!described(&after, "Beta one."), "{after:?}");
+    assert!(described(&after, "Beta rewritten."));
+    // Every statement not about b is exactly as it was.
+    let b = document_iri("notes", "b.txt");
+    let others = |lines: &[String]| -> Vec<String> {
+        lines.iter().filter(|l| !l.contains(&b)).cloned().collect()
+    };
+    assert_eq!(others(&after), others(&before));
+}
+
+#[test]
+fn a_removed_document_has_its_triples_removed_and_a_shared_statement_stays() {
+    let h = host("ingest-removed");
+    let cap = caller(&h, &[]);
+    ingest(&h, &cap).unwrap();
+    std::fs::remove_file(h.scratch.knowledge().join("notes/sub/c.txt")).unwrap();
+    h.kernel
+        .cut(format!("{}notes/sub/c.txt", ikigai_knowledge::FILE_PREFIX).as_str());
+    let answer = ingest(&h, &cap).unwrap();
+    assert!(
+        answer.contains("2 documents")
+            && answer.contains("added 0, replaced 0, removed 1, unchanged 2")
+            && answer.contains("statements inserted 0, deleted 3"),
+        "{answer}"
+    );
+    let after = stored(&h, &source_graph("notes"));
+    assert!(!described(&after, "Gamma."), "{after:?}");
+    // a and b still state the shared statement, so removing c leaves it.
+    assert!(after
+        .iter()
+        .any(|l| l == "<urn:test:corpus> <urn:test:has> \"shared\" ."));
+    // The record holds the mode, and no longer names c.
+    let record = stored(&h, &record_graph("notes"));
+    assert!(record.contains(
+        &"<urn:knowledge:source:name:notes> <https://ikigai-rs.dev/ns/knowledge#mode> \
+          <https://ikigai-rs.dev/ns/knowledge#Mirror> ."
+            .to_string()
+    ));
+    let record = stored(&h, &record_graph("notes"));
+    assert!(!record
+        .iter()
+        .any(|l| l.contains(&document_iri("notes", "sub/c.txt"))));
+}
+
+#[test]
+fn ingest_without_a_store_grant_is_refused_before_anything_is_read() {
+    let h = host("ingest-no-store-grant");
+    let graph = format!("{STORE_GRAPH_WRITE_PREFIX}{}", source_graph("notes"));
+    let err = ingest(&h, &caller(&h, &[&graph])).unwrap_err();
+    match err {
+        Error::Denied(why) => assert!(why.to_string().contains(&graph), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(h.lifts.load(Ordering::SeqCst), 0);
+}
+
+// --------------------------------------------------------- a declaration with no lift
+
+#[test]
+fn a_declaration_with_no_lift_is_unchanged_and_lifts_only_rdf() {
+    let scratch = Scratch::new("lift-none");
+    scratch.declare(
+        "docs",
+        "<> <https://ikigai-rs.dev/ns/knowledge#documentBase> <urn:knowledge:file:path:docs/> .\n",
+    );
+    write(&scratch, "docs/a.md", "# Alpha\n\nOne.\n\nTwo.\n");
+    write(&scratch, "docs/g.ttl", "<urn:x:a> <urn:x:p> \"o\" .\n");
+    write(
+        &scratch,
+        "chunking/prose.ttl",
+        "<> <https://ikigai-rs.dev/ns/knowledge#maxCharacters> 7 .\n",
+    );
+    let kernel = kernel(&scratch);
+    let cap = Capability::scoped([
+        source_scope("docs"),
+        ikigai_knowledge::chunking_scope("prose"),
+        format!("urn:cap:fs:read:{}", scratch.knowledge().display()),
+    ]);
+    let a = document_iri("docs", "a.md");
+    let err = issue(&kernel, request(Verb::Source, &lift_iri(&a), &[]), &cap).unwrap_err();
+    match err {
+        Error::NotFound(why) => {
+            assert!(why.contains("the source `docs` declares no lift"), "{why}")
+        }
+        other => panic!("{other:?}"),
+    }
+    // A document that is already RDF is its own lift.
+    let g = document_iri("docs", "g.ttl");
+    let lifted = issue(
+        &kernel,
+        request(
+            Verb::Source,
+            &lift_iri(&g),
+            &[("as", "application/n-triples")],
+        ),
+        &cap,
+    )
+    .unwrap();
+    assert_eq!(text(&lifted), "<urn:x:a> <urn:x:p> \"o\" .\n");
+    // Its passages are the paragraph rule's, exactly as before.
+    let list = issue(
+        &kernel,
+        request(
+            Verb::Source,
+            &format!("{CHUNK_PREFIX}{a}:chunking:prose"),
+            &[],
+        ),
+        &cap,
+    )
+    .unwrap();
+    let expected: String = ikigai_knowledge::chunk("# Alpha\n\nOne.\n\nTwo.\n", 7)
+        .into_iter()
+        .map(|(s, e)| format!("{}\n", ikigai_knowledge::passage_iri(&a, s, e)))
+        .collect();
+    assert_eq!(text(&list), expected);
+}
+
+// ------------------------------------------------------- upgrade from older versions
+
+/// A declaration as each released version's README wrote it carries none of the new terms
+/// and reads exactly as before: the same text face, and no lift.
+#[test]
+fn a_declaration_from_each_released_version_reads_as_before() {
+    let fixtures = [
+        ("0.1.0", include_str!("fixtures/upgrade/0.1.0.ttl")),
+        ("0.1.1", include_str!("fixtures/upgrade/0.1.1.ttl")),
+        ("0.1.2", include_str!("fixtures/upgrade/0.1.2.ttl")),
+        ("main-0.1.2", include_str!("fixtures/upgrade/documents.ttl")),
+    ];
+    let expected = [
+        "source v: 2 statements\n<urn:knowledge:source:name:v>\n  \
+         <http://purl.org/dc/terms/title> \"The work ledger\"\n  \
+         <http://purl.org/dc/terms/source> <urn:iki:ledger:item>\n",
+        "source v: 2 statements\n<urn:knowledge:source:name:v>\n  \
+         <http://purl.org/dc/terms/title> \"The work ledger\"\n  \
+         <http://purl.org/dc/terms/hasPart> <urn:iki:ledger:graph:default>\n",
+        "source v: 2 statements\n<urn:knowledge:source:name:v>\n  \
+         <http://purl.org/dc/terms/title> \"The work ledger\"\n  \
+         <http://purl.org/dc/terms/hasPart> <urn:iki:ledger:graph:default>\n",
+        "source v: 2 statements\n<urn:knowledge:source:name:v>\n  \
+         <http://purl.org/dc/terms/title> \"Our docs\"\n  \
+         <https://ikigai-rs.dev/ns/knowledge#documentBase> <urn:knowledge:file:path:docs/>\n",
+    ];
+    for ((version, turtle), expected) in fixtures.iter().zip(expected) {
+        let scratch = Scratch::new("upgrade");
+        scratch.declare("v", turtle);
+        write(&scratch, "docs/a.md", "# Alpha\n");
+        let kernel = kernel(&scratch);
+        let cap = reader(&scratch, "v");
+        let face = issue(&kernel, source("v", None), &cap).unwrap();
+        assert_eq!(text(&face), expected, "{version}");
+        // No lift: a document of it is not RDF, so it has none, and the sentence says so.
+        let err = issue(
+            &kernel,
+            request(Verb::Source, &lift_iri(&document_iri("v", "a.md")), &[]),
+            &cap,
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("declares no lift") || message.contains("holds no documents"),
+            "{version}: {message}"
+        );
+    }
+}

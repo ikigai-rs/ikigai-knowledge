@@ -1,0 +1,995 @@
+//! A source's lift, its mapping and its mode; a document's lift; and ingest into the store.
+//!
+//! A source declaration may say how its documents become RDF, with four terms beside
+//! `knowledge:documentBase`, each read from the Turtle file the same way:
+//!
+//! ```turtle
+//! <> knowledge:documentBase <urn:knowledge:file:path:notes/> ;
+//!    knowledge:lift <urn:markdown:lift> ;                    # answers RDF, given src=
+//!    knowledge:mapping <urn:knowledge:file:path:mapping/notes.rq> ;  # a SPARQL CONSTRUCT
+//!    knowledge:include "**/*.md" ;                           # a glob over the base
+//!    knowledge:mode knowledge:Mirror .                       # Mirror, Seed or Read
+//! ```
+//!
+//! None of them names a format: the lift is a resource the host binds, the mapping a query a
+//! person writes, and this crate only issues them, under the CALLER's capability.
+//!
+//! - **`urn:knowledge:structure:document:{d}`** is the lift's own answer for the document:
+//!   the lift issued with `src={d}`, or, with no lift declared, the document itself when it
+//!   is already RDF. N-Triples.
+//! - **`urn:knowledge:lift:document:{d}`** is that structure with the source's mapping
+//!   applied: a SPARQL CONSTRUCT run by `urn:sparql:construct` (ikigai-sparql, which the
+//!   host binds) over the structure. With no mapping, it is the structure.
+//! - **`urn:knowledge:graph:source:{s}`**, as a `Sink`, is ingest: it brings the store's
+//!   named graph of that name in step with the source's documents, replacing exactly the
+//!   triples of each document that changed and removing those of each document that is gone.
+//!
+//! # One graph per source, each document's triples replaceable
+//!
+//! A source's documents land in ONE named graph, `urn:knowledge:graph:source:{s}`, and a
+//! companion graph, `urn:knowledge:record:source:{s}`, records each document's revision and
+//! the statements it contributed. Replacing a document deletes what it alone stated and
+//! inserts what it states now; a statement another document still states stays. A caller is
+//! granted a whole source with one exact token, `urn:cap:store:read:graph:<that graph>`,
+//! however many documents it holds and however many are added later. The README gives the
+//! measurement behind the choice (`tests/ingest_measure.rs`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use async_trait::async_trait;
+use ikigai_core::{
+    ArgRef, ArgSpec, Description, Endpoint, Error, Invocation, ReprType, Representation, Request,
+    Result, Verb,
+};
+use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
+use oxttl::{NQuadsParser, NTriplesParser, TriGParser, TurtleParser};
+
+use crate::document::{document_iri, split_alias, DOCUMENT_BASE, DOCUMENT_PREFIX};
+use crate::graph::{
+    as_input, graph_face, iri, write_graph, STORE_GRAPH_READ, STORE_GRAPH_READ_PREFIX,
+};
+use crate::{
+    check_name, read_turtle, source_file, source_iri, source_scope, FS_READ, SOURCE_READ,
+    XSD_STRING,
+};
+
+/// The term a source declaration names its lift with: the IRI of a resource that answers a
+/// document's structure as RDF, given `src=` the document's IRI.
+pub const LIFT: &str = "https://ikigai-rs.dev/ns/knowledge#lift";
+/// The term a source declaration names its mapping with: the IRI of a resource whose text is
+/// a SPARQL CONSTRUCT, run over each document's structure.
+pub const MAPPING: &str = "https://ikigai-rs.dev/ns/knowledge#mapping";
+/// The term a source declaration says which documents under its base it holds with: a glob,
+/// `*` and `?` within one path segment, `**` across any number of them.
+pub const INCLUDE: &str = "https://ikigai-rs.dev/ns/knowledge#include";
+/// The term a source declaration states its mode with: [`MIRROR`], [`SEED`] or [`READ`].
+pub const MODE: &str = "https://ikigai-rs.dev/ns/knowledge#mode";
+/// The mode in which the store's copy follows the files, and whatever writes may write back.
+pub const MIRROR: &str = "https://ikigai-rs.dev/ns/knowledge#Mirror";
+/// The mode in which the files seed the store's copy once, and the copy is then its own.
+pub const SEED: &str = "https://ikigai-rs.dev/ns/knowledge#Seed";
+/// The mode in which the files are read and nothing writes them: the default.
+pub const READ: &str = "https://ikigai-rs.dev/ns/knowledge#Read";
+
+/// The IRI template a document's lift is served at.
+pub const LIFT_TEMPLATE: &str = "urn:knowledge:lift:document:{d}";
+/// The IRI prefix of [`LIFT_TEMPLATE`]: a document's IRI follows it.
+pub const LIFT_PREFIX: &str = "urn:knowledge:lift:document:";
+/// The lift endpoint's description id.
+pub const LIFT_ID: &str = "knowledge-lift";
+/// The IRI template a document's structure, the lift's own answer, is served at.
+pub const STRUCTURE_TEMPLATE: &str = "urn:knowledge:structure:document:{d}";
+/// The IRI prefix of [`STRUCTURE_TEMPLATE`].
+pub const STRUCTURE_PREFIX: &str = "urn:knowledge:structure:document:";
+/// The structure endpoint's description id.
+pub const STRUCTURE_ID: &str = "knowledge-structure";
+/// The IRI template ingest is a `Sink` on; also the store's named graph it writes.
+pub const INGEST_TEMPLATE: &str = "urn:knowledge:graph:source:{s}";
+/// The IRI prefix of [`INGEST_TEMPLATE`]: a source's name follows it.
+pub const INGEST_PREFIX: &str = "urn:knowledge:graph:source:";
+/// The ingest endpoint's description id.
+pub const INGEST_ID: &str = "knowledge-ingest";
+/// The store graph ingest records each document's revision and statements in: this followed
+/// by the source's name.
+pub const RECORD_PREFIX: &str = "urn:knowledge:record:source:";
+/// Where a mapping is run: ikigai-sparql's CONSTRUCT, which the host binds.
+pub const SPARQL_CONSTRUCT: &str = "urn:sparql:construct";
+/// ikigai-store's narrow write of one named graph is this followed by the graph's IRI.
+pub const STORE_GRAPH_WRITE_PREFIX: &str = "urn:cap:store:write:graph:";
+/// What ingest declares of the store: some named-graph write grant.
+pub const STORE_GRAPH_WRITE: &str = "urn:cap:store:write:graph:*";
+/// The most statements one document's lift answers, after its mapping: past it, the lift is
+/// refused, never cut.
+pub const LIFT_STATEMENTS: usize = 10_000;
+/// The most documents one ingest takes: past it, ingest is refused before anything is written.
+pub const INGEST_DOCUMENTS: usize = 10_000;
+
+const OA_START: &str = "http://www.w3.org/ns/oa#start";
+const OA_END: &str = "http://www.w3.org/ns/oa#end";
+const REVISION: &str = "https://ikigai-rs.dev/ns/knowledge#revision";
+const STATEMENTS: &str = "https://ikigai-rs.dev/ns/knowledge#statements";
+const TEXT: &str = "text/plain";
+const TURTLE: &str = "text/turtle";
+const NTRIPLES: &str = "application/n-triples";
+const NQUADS: &str = "application/n-quads";
+const TRIG: &str = "application/trig";
+/// How deep ingest walks the directories under a base.
+const WALK_DEPTH: usize = 32;
+
+/// The name of the store graph ingest writes the source `source`'s documents to.
+///
+/// ```
+/// assert_eq!(
+///     ikigai_knowledge::source_graph("docs"),
+///     "urn:knowledge:graph:source:docs"
+/// );
+/// ```
+pub fn source_graph(source: &str) -> String {
+    format!("{INGEST_PREFIX}{source}")
+}
+
+/// The name of the store graph ingest records the source `source`'s documents in.
+///
+/// ```
+/// assert_eq!(
+///     ikigai_knowledge::record_graph("docs"),
+///     "urn:knowledge:record:source:docs"
+/// );
+/// ```
+pub fn record_graph(source: &str) -> String {
+    format!("{RECORD_PREFIX}{source}")
+}
+
+/// The name of the lift of `document`.
+///
+/// ```
+/// assert_eq!(
+///     ikigai_knowledge::lift_iri("urn:knowledge:document:source:docs:id:a.md"),
+///     "urn:knowledge:lift:document:urn:knowledge:document:source:docs:id:a.md"
+/// );
+/// ```
+pub fn lift_iri(document: &str) -> String {
+    format!("{LIFT_PREFIX}{document}")
+}
+
+/// Whether `glob` matches the relative path `path`: `*` and `?` stay within one segment,
+/// and a `**` segment matches any number of segments, none included.
+///
+/// ```
+/// use ikigai_knowledge::glob_matches;
+/// assert!(glob_matches("**/*.md", "a.md"));
+/// assert!(glob_matches("**/*.md", "guide/intro.md"));
+/// assert!(!glob_matches("*.md", "guide/intro.md"));
+/// assert!(glob_matches("guide/?.ttl", "guide/a.ttl"));
+/// assert!(!glob_matches("**/*.md", "a.ttl"));
+/// ```
+pub fn glob_matches(glob: &str, path: &str) -> bool {
+    let pattern: Vec<&str> = glob.split('/').collect();
+    let segments: Vec<&str> = path.split('/').collect();
+    segments_match(&pattern, &segments)
+}
+
+fn segments_match(pattern: &[&str], path: &[&str]) -> bool {
+    match pattern.split_first() {
+        None => path.is_empty(),
+        Some((&"**", rest)) => (0..=path.len()).any(|skip| segments_match(rest, &path[skip..])),
+        Some((first, rest)) => match path.split_first() {
+            Some((segment, tail)) => {
+                let p: Vec<char> = first.chars().collect();
+                let s: Vec<char> = segment.chars().collect();
+                segment_matches(&p, &s) && segments_match(rest, tail)
+            }
+            None => false,
+        },
+    }
+}
+
+fn segment_matches(p: &[char], s: &[char]) -> bool {
+    match p.split_first() {
+        None => s.is_empty(),
+        Some(('*', rest)) => (0..=s.len()).any(|skip| segment_matches(rest, &s[skip..])),
+        Some(('?', rest)) => !s.is_empty() && segment_matches(rest, &s[1..]),
+        Some((c, rest)) => s.first() == Some(c) && segment_matches(rest, &s[1..]),
+    }
+}
+
+/// What a source declaration says about its documents.
+#[derive(Debug, Clone)]
+pub(crate) struct SourceConfig {
+    pub(crate) base: Option<String>,
+    pub(crate) lift: Option<String>,
+    pub(crate) mapping: Option<String>,
+    pub(crate) include: Vec<String>,
+    pub(crate) mode: &'static str,
+}
+
+impl SourceConfig {
+    /// The mode's short name, as a person reads it.
+    pub(crate) fn mode_name(&self) -> &'static str {
+        self.mode.rsplit('#').next().unwrap_or(self.mode)
+    }
+}
+
+/// Read the source `name`'s declaration: its base, lift, mapping, include and mode. A
+/// declaration with none of the four new terms reads as before: no lift, no mapping,
+/// everything under the base, mode `Read`.
+pub(crate) async fn read_config(inv: &Invocation<'_>, name: &str) -> Result<SourceConfig> {
+    let file = source_file(name)?;
+    let path = format!("knowledge/source/{name}.ttl");
+    let base = source_iri(name);
+    let what = format!("source `{name}`");
+    let triples = read_turtle(inv, &file, &base, &what, &path).await?;
+    let stated = |term: &str| -> Vec<&Term> {
+        triples
+            .iter()
+            .filter(|t| {
+                matches!(&t.subject, NamedOrBlankNode::NamedNode(s) if s.as_str() == base)
+                    && t.predicate.as_str() == term
+            })
+            .map(|t| &t.object)
+            .collect()
+    };
+    let refuse = |term: &str, how: &str| {
+        Error::Endpoint(format!(
+            "{what}: {path} states <{term}> {how}; state it at most once, as {}",
+            match term {
+                INCLUDE => "a string such as \"**/*.md\"",
+                MODE => "knowledge:Mirror, knowledge:Seed or knowledge:Read",
+                _ => "an IRI",
+            }
+        ))
+    };
+    let one_iri = |term: &str| -> Result<Option<String>> {
+        match stated(term).as_slice() {
+            [] => Ok(None),
+            [Term::NamedNode(n)] => Ok(Some(n.as_str().to_string())),
+            [_] => Err(refuse(term, "with a value that is not an IRI")),
+            _ => Err(refuse(term, "more than once")),
+        }
+    };
+    let base_iri = match stated(DOCUMENT_BASE).as_slice() {
+        [] => None,
+        [Term::NamedNode(n)] => Some(n.as_str().to_string()),
+        [_] => return Err(refuse(DOCUMENT_BASE, "with a value that is not an IRI")),
+        _ => return Err(refuse(DOCUMENT_BASE, "more than once")),
+    };
+    let lift = one_iri(LIFT)?;
+    let mapping = one_iri(MAPPING)?;
+    let mut include = Vec::new();
+    for object in stated(INCLUDE) {
+        match object {
+            Term::Literal(l) if !l.value().trim().is_empty() && !l.value().contains('\n') => {
+                include.push(l.value().trim().to_string())
+            }
+            _ => return Err(refuse(INCLUDE, "with a value that is not a one-line glob")),
+        }
+    }
+    include.sort();
+    let mode = match one_iri(MODE) {
+        Ok(None) => READ,
+        Ok(Some(m)) if m == MIRROR => MIRROR,
+        Ok(Some(m)) if m == SEED => SEED,
+        Ok(Some(m)) if m == READ => READ,
+        Ok(Some(m)) => return Err(refuse(MODE, &format!("as <{m}>, which is not a mode"))),
+        Err(_) => return Err(refuse(MODE, "more than once, or not as an IRI")),
+    };
+    Ok(SourceConfig {
+        base: base_iri,
+        lift,
+        mapping,
+        include,
+        mode,
+    })
+}
+
+/// The source alias `{d}` names, refusing a caller who may not read its source before
+/// anything is read.
+fn alias_arg<'a>(inv: &'a Invocation<'_>) -> Result<(&'a str, &'a str, &'a str)> {
+    let d = inv
+        .bindings
+        .get("d")
+        .ok_or_else(|| Error::MissingArgument("d".to_string()))?;
+    let Some((source, id)) = split_alias(d) else {
+        return Err(Error::InvalidArgument {
+            name: "d".to_string(),
+            detail: format!(
+                "`{d}` is not a source's document: a lift is declared by a source, so name the \
+                 document as {DOCUMENT_PREFIX}{{s}}:id:{{id}}"
+            ),
+        });
+    };
+    if d.contains(',') {
+        return Err(Error::InvalidArgument {
+            name: "d".to_string(),
+            detail: format!(
+                "`{d}` holds a comma, which a SPARQL engine reads as two graphs; rename the \
+                 document"
+            ),
+        });
+    }
+    if !inv.capability.allows(&source_scope(source)) {
+        return Err(Error::Denied(
+            format!(
+                "lifting the documents of the source `{source}` takes `{}`",
+                source_scope(source)
+            )
+            .into(),
+        ));
+    }
+    Ok((d, source, id))
+}
+
+/// The RDF media types a lift or a document may answer in, which this crate parses as is.
+fn rdf_media(media: &str) -> Option<&'static str> {
+    match ikigai_core::media_type_essence(media).as_str() {
+        TURTLE => Some(TURTLE),
+        NTRIPLES => Some(NTRIPLES),
+        NQUADS => Some(NQUADS),
+        TRIG => Some(TRIG),
+        _ => None,
+    }
+}
+
+/// Parse RDF answered in `media`, its triples (a quad's graph name dropped).
+fn parse_rdf(bytes: &[u8], media: &'static str, base: &str, what: &str) -> Result<Vec<Triple>> {
+    let failed = |e: String| Error::Endpoint(format!("{what} is not valid {media}: {e}"));
+    let mut out = Vec::new();
+    match media {
+        NTRIPLES => {
+            for t in NTriplesParser::new().for_slice(bytes) {
+                out.push(t.map_err(|e| failed(e.to_string()))?);
+            }
+        }
+        NQUADS => {
+            for q in NQuadsParser::new().for_slice(bytes) {
+                out.push(Triple::from(q.map_err(|e| failed(e.to_string()))?));
+            }
+        }
+        TRIG => {
+            let parser = TriGParser::new()
+                .with_base_iri(base)
+                .map_err(|e| failed(e.to_string()))?;
+            for q in parser.for_slice(bytes) {
+                out.push(Triple::from(q.map_err(|e| failed(e.to_string()))?));
+            }
+        }
+        _ => {
+            let parser = TurtleParser::new()
+                .with_base_iri(base)
+                .map_err(|e| failed(e.to_string()))?;
+            for t in parser.for_slice(bytes) {
+                out.push(t.map_err(|e| failed(e.to_string()))?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Refuse a graph past [`LIFT_STATEMENTS`], in words.
+fn bounded(document: &str, triples: &[Triple]) -> Result<()> {
+    if triples.len() > LIFT_STATEMENTS {
+        return Err(Error::Endpoint(format!(
+            "the lift of `{document}` has more than {LIFT_STATEMENTS} statements, the most one \
+             document may have: it was refused, not cut; narrow the mapping or split the \
+             document"
+        )));
+    }
+    Ok(())
+}
+
+/// Read the mapping the source declares: its text, a SPARQL CONSTRUCT. Read under the
+/// caller's capability, so a caller without the mapping's scope is refused here, before the
+/// document is read.
+async fn read_mapping(inv: &Invocation<'_>, source: &str, mapping: &str) -> Result<String> {
+    let target = iri(mapping)?;
+    let repr = match inv.source(&target).await {
+        Ok(repr) => repr,
+        Err(Error::NotFound(why)) => {
+            inv.depends_on(mapping);
+            return Err(Error::NotFound(format!(
+                "the source `{source}` declares the mapping <{mapping}>, and nothing is there: \
+                 {why}"
+            )));
+        }
+        Err(Error::Unresolved(_)) => {
+            inv.depends_on(mapping);
+            return Err(Error::NotFound(format!(
+                "the source `{source}` declares the mapping <{mapping}>, and nothing serves it \
+                 in this kernel"
+            )));
+        }
+        Err(e) => return Err(e),
+    };
+    String::from_utf8(repr.bytes.to_vec()).map_err(|_| {
+        Error::Endpoint(format!(
+            "the mapping <{mapping}> of the source `{source}` is not UTF-8 text, so it is no \
+             SPARQL query"
+        ))
+    })
+}
+
+/// The structure of `document`: the lift's answer for it, or the document itself when the
+/// source declares no lift and it is already RDF.
+async fn structure(
+    inv: &Invocation<'_>,
+    document: &str,
+    source: &str,
+    config: &SourceConfig,
+) -> Result<Vec<Triple>> {
+    let (repr, what) = match &config.lift {
+        Some(lift) => {
+            let request = Request::new(Verb::Source, iri(lift)?)
+                .with_arg("src", ArgRef::Inline(document.as_bytes().to_vec()));
+            let repr = match inv.issue(request).await {
+                Ok(repr) => repr,
+                Err(Error::Unresolved(_)) => {
+                    return Err(Error::NotFound(format!(
+                        "the source `{source}` declares the lift <{lift}>, and nothing serves \
+                         it in this kernel; the host binds the lift"
+                    )))
+                }
+                Err(e) => return Err(e),
+            };
+            (repr, format!("the lift <{lift}> of `{document}`"))
+        }
+        None => {
+            let repr = match inv.source(&iri(document)?).await {
+                Ok(repr) => repr,
+                Err(Error::NotFound(why)) => {
+                    inv.depends_on(document);
+                    return Err(Error::NotFound(format!("no document `{document}`: {why}")));
+                }
+                Err(e) => return Err(e),
+            };
+            if rdf_media(&repr.repr_type.media_type).is_none() {
+                return Err(Error::NotFound(format!(
+                    "`{document}` has no lift: the source `{source}` declares no lift \
+                     (knowledge:lift), and the document is served as {}, not RDF",
+                    repr.repr_type.media_type
+                )));
+            }
+            (repr, format!("`{document}`"))
+        }
+    };
+    let Some(media) = rdf_media(&repr.repr_type.media_type) else {
+        return Err(Error::Endpoint(format!(
+            "{what} answered {}, not RDF: a lift answers Turtle, N-Triples, N-Quads or TriG",
+            repr.repr_type.media_type
+        )));
+    };
+    parse_rdf(&repr.bytes, media, document, &what)
+}
+
+/// The lift of `document`: its structure with the mapping applied, bounded.
+pub(crate) async fn lift_of(
+    inv: &Invocation<'_>,
+    document: &str,
+    source: &str,
+    config: &SourceConfig,
+) -> Result<Vec<Triple>> {
+    let Some(mapping) = &config.mapping else {
+        let triples = structure(inv, document, source, config).await?;
+        bounded(document, &triples)?;
+        return Ok(triples);
+    };
+    // The mapping first, then the structure: a caller who may not read either is refused
+    // before the document is read.
+    let query = read_mapping(inv, source, mapping).await?;
+    let request = Request::new(Verb::Source, iri(SPARQL_CONSTRUCT)?)
+        .with_arg("query", ArgRef::Inline(query.into_bytes()))
+        .with_arg(
+            "graph",
+            ArgRef::Inline(format!("{STRUCTURE_PREFIX}{document}").into_bytes()),
+        )
+        .with_arg("as", ArgRef::Inline(NTRIPLES.as_bytes().to_vec()))
+        .with_arg(
+            "max_rows",
+            ArgRef::Inline(LIFT_STATEMENTS.to_string().into_bytes()),
+        );
+    let repr = match inv.issue(request).await {
+        Ok(repr) => repr,
+        Err(Error::Unresolved(_)) => {
+            return Err(Error::NotFound(format!(
+                "the source `{source}` declares a mapping, and nothing answers \
+                 {SPARQL_CONSTRUCT} in this kernel to run it; a host binds ikigai-sparql there"
+            )))
+        }
+        Err(Error::InvalidArgument { name, detail }) if detail.contains("exceeds") => {
+            return Err(Error::Endpoint(format!(
+                "the mapping <{mapping}> makes more than {LIFT_STATEMENTS} statements of \
+                 `{document}`, the most one document may have: it was refused, not cut \
+                 ({name}: {detail})"
+            )))
+        }
+        Err(e) => return Err(e),
+    };
+    let triples = parse_rdf(
+        &repr.bytes,
+        NTRIPLES,
+        document,
+        &format!("the mapping <{mapping}> over `{document}`"),
+    )?;
+    bounded(document, &triples)?;
+    Ok(triples)
+}
+
+/// The blocks a lifted document gives, as character ranges: every subject with one
+/// `oa:start` and one `oa:end`, whole numbers, start before end and within `length`, in
+/// document order. Empty when the lift gives none.
+pub(crate) fn blocks(triples: &[Triple], length: usize) -> Vec<(usize, usize)> {
+    let mut starts: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut ends: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for t in triples {
+        let into = match t.predicate.as_str() {
+            OA_START => &mut starts,
+            OA_END => &mut ends,
+            _ => continue,
+        };
+        if let Term::Literal(l) = &t.object {
+            if let Ok(n) = l.value().parse::<usize>() {
+                into.entry(t.subject.to_string()).or_default().push(n);
+            }
+        }
+    }
+    let mut out: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for (subject, s) in &starts {
+        if let (Some(e), [start]) = (ends.get(subject), s.as_slice()) {
+            if let [end] = e.as_slice() {
+                if start < end && *end <= length {
+                    out.insert((*start, *end));
+                }
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// The endpoint at [`STRUCTURE_TEMPLATE`].
+pub(crate) struct StructureEndpoint;
+
+#[async_trait]
+impl Endpoint for StructureEndpoint {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        let (document, source, _) = alias_arg(inv)?;
+        let config = read_config(inv, source).await?;
+        let triples = structure(inv, document, source, &config).await?;
+        bounded(document, &triples)?;
+        write_graph(triples, NTRIPLES)
+    }
+
+    fn describe(&self) -> Description {
+        Description::new(STRUCTURE_ID)
+            .title("Knowledge document structure")
+            .summary(
+                "A source's document as its lift answers it, before any mapping: the lift the \
+                 declaration names with knowledge:lift, issued with src={d} under your \
+                 capability, or, with no lift declared, the document itself when it is \
+                 already RDF. At most 10000 statements, refused past that. Takes \
+                 urn:cap:knowledge:read:source:name:{s} and whatever the lift and the \
+                 document take. application/n-triples. Cached under what it read.",
+            )
+            .verb(Verb::Source)
+            .verb(Verb::Meta)
+            .requires(SOURCE_READ)
+            .requires(FS_READ)
+            .input(
+                ArgSpec::new("d")
+                    .summary("the document: urn:knowledge:document:source:{s}:id:{id}")
+                    .class(XSD_STRING)
+                    .binding(),
+            )
+            .output(NTRIPLES)
+    }
+}
+
+/// The endpoint at [`LIFT_TEMPLATE`].
+pub(crate) struct LiftEndpoint;
+
+#[async_trait]
+impl Endpoint for LiftEndpoint {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        let (document, source, _) = alias_arg(inv)?;
+        let media = graph_face(inv, "a lift")?;
+        let config = read_config(inv, source).await?;
+        let triples = lift_of(inv, document, source, &config).await?;
+        write_graph(triples, media)
+    }
+
+    fn describe(&self) -> Description {
+        Description::new(LIFT_ID)
+            .title("Knowledge document lift")
+            .summary(
+                "A source's document as RDF: its structure (the lift the declaration names \
+                 with knowledge:lift, issued with src={d}, or the document itself when it is \
+                 already RDF and no lift is declared) with the declaration's knowledge:mapping \
+                 applied, a SPARQL CONSTRUCT run by urn:sparql:construct. Every sub-request is \
+                 yours: without the lift's or the mapping's scope you are refused before the \
+                 document is read. A document that is not RDF, of a source that declares no \
+                 lift, is not-found. At most 10000 statements, refused past that. Takes \
+                 urn:cap:knowledge:read:source:name:{s}. text/turtle by default, \
+                 as=application/n-triples. Cached under the document's and the mapping's \
+                 threads.",
+            )
+            .verb(Verb::Source)
+            .verb(Verb::Meta)
+            .requires(SOURCE_READ)
+            .requires(FS_READ)
+            .input(
+                ArgSpec::new("d")
+                    .summary("the document: urn:knowledge:document:source:{s}:id:{id}")
+                    .class(XSD_STRING)
+                    .binding(),
+            )
+            .input(as_input())
+            .output(TURTLE)
+            .output(NTRIPLES)
+    }
+}
+
+/// The documents under `base` that `include` takes, as ids, sorted.
+async fn documents(
+    inv: &Invocation<'_>,
+    source: &str,
+    base: &str,
+    include: &[String],
+) -> Result<Vec<String>> {
+    let Some(dir) = base.strip_suffix('/') else {
+        return Err(Error::Endpoint(format!(
+            "source `{source}`: its documentBase <{base}> does not end in `/`, so it names no \
+             directory to ingest; end it with `/`"
+        )));
+    };
+    let mut found = Vec::new();
+    let mut pending: Vec<(String, usize)> = vec![(String::new(), 0)];
+    while let Some((prefix, depth)) = pending.pop() {
+        let listing = if prefix.is_empty() {
+            dir.to_string()
+        } else {
+            format!("{base}{}", prefix.trim_end_matches('/'))
+        };
+        let names = match inv.source(&iri(&listing)?).await {
+            Ok(repr) => String::from_utf8_lossy(&repr.bytes).into_owned(),
+            Err(Error::NotFound(_)) if prefix.is_empty() => String::new(),
+            Err(e) => return Err(e),
+        };
+        for name in names.lines().map(str::trim).filter(|n| !n.is_empty()) {
+            let id = format!("{prefix}{name}");
+            // A directory answers its listing as text/uri-list; a file refuses that face.
+            let probe = Request::new(Verb::Source, iri(&format!("{base}{id}"))?)
+                .with_arg("as", ArgRef::Inline(b"text/uri-list".to_vec()));
+            let directory = inv.issue(probe).await.is_ok();
+            if directory {
+                if depth + 1 < WALK_DEPTH {
+                    pending.push((format!("{id}/"), depth + 1));
+                }
+                continue;
+            }
+            let taken = include.is_empty() || include.iter().any(|g| glob_matches(g, &id));
+            if taken && split_alias(&document_iri(source, &id)).is_some() {
+                found.push(id);
+                if found.len() > INGEST_DOCUMENTS {
+                    return Err(Error::Endpoint(format!(
+                        "source `{source}` holds more than {INGEST_DOCUMENTS} documents, the \
+                         most one ingest takes: nothing was written; narrow knowledge:include"
+                    )));
+                }
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// A document as the record holds it: its revision and its statements.
+#[derive(Default, Clone, PartialEq)]
+struct Recorded {
+    revision: String,
+    statements: BTreeSet<String>,
+}
+
+/// The statements as N-Triples lines, without their final ` .`.
+fn lines(triples: &[Triple]) -> BTreeSet<String> {
+    triples.iter().map(|t| t.to_string()).collect()
+}
+
+/// Read the record graph: each document's revision and statements, by its alias.
+/// And the mode statement it holds, if any.
+async fn read_record(
+    inv: &Invocation<'_>,
+    record: &str,
+) -> Result<(BTreeMap<String, Recorded>, Option<String>)> {
+    let query = "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }";
+    let triples =
+        match crate::graph::construct(inv, &[record.to_string()], query).await {
+            Ok(t) => t,
+            Err(Error::NotFound(_)) => Vec::new(),
+            Err(Error::Unresolved(_)) => return Err(Error::NotFound(
+                "no store answers urn:iki:store:graph-construct in this kernel; a host ingests \
+                 by binding ikigai-store beside this space"
+                    .to_string(),
+            )),
+            Err(e) => return Err(e),
+        };
+    let mut out: BTreeMap<String, Recorded> = BTreeMap::new();
+    let mut mode = None;
+    for t in triples {
+        if t.predicate.as_str() == MODE {
+            mode = Some(t.to_string());
+            continue;
+        }
+        let (NamedOrBlankNode::NamedNode(s), Term::Literal(l)) = (&t.subject, &t.object) else {
+            continue;
+        };
+        if !s.as_str().starts_with(DOCUMENT_PREFIX) {
+            continue;
+        }
+        let entry = out.entry(s.as_str().to_string()).or_default();
+        match t.predicate.as_str() {
+            REVISION => entry.revision = l.value().to_string(),
+            STATEMENTS => {
+                entry.statements = l
+                    .value()
+                    .lines()
+                    .map(|line| line.trim().trim_end_matches(" .").to_string())
+                    .filter(|line| !line.is_empty())
+                    .collect()
+            }
+            _ => {}
+        }
+    }
+    Ok((out, mode))
+}
+
+/// The record statements of one document.
+fn record_lines(alias: &str, recorded: &Recorded) -> Vec<String> {
+    let subject = NamedNode::new_unchecked(alias);
+    let statements: String = recorded
+        .statements
+        .iter()
+        .map(|s| format!("{s} .\n"))
+        .collect();
+    vec![
+        Triple::new(
+            subject.clone(),
+            NamedNode::new_unchecked(REVISION),
+            Literal::new_simple_literal(&recorded.revision),
+        )
+        .to_string(),
+        Triple::new(
+            subject,
+            NamedNode::new_unchecked(STATEMENTS),
+            Literal::new_simple_literal(statements),
+        )
+        .to_string(),
+    ]
+}
+
+/// One `DELETE DATA` and one `INSERT DATA` on `graph` through ikigai-store's narrow door,
+/// skipped when both are empty.
+async fn update(
+    inv: &Invocation<'_>,
+    graph: &str,
+    delete: &BTreeSet<String>,
+    insert: &BTreeSet<String>,
+) -> Result<()> {
+    if delete.is_empty() && insert.is_empty() {
+        return Ok(());
+    }
+    let block =
+        |set: &BTreeSet<String>| -> String { set.iter().map(|s| format!("{s} .\n")).collect() };
+    let mut parts = Vec::new();
+    if !delete.is_empty() {
+        parts.push(format!(
+            "DELETE DATA {{ GRAPH <{graph}> {{\n{}}} }}",
+            block(delete)
+        ));
+    }
+    if !insert.is_empty() {
+        parts.push(format!(
+            "INSERT DATA {{ GRAPH <{graph}> {{\n{}}} }}",
+            block(insert)
+        ));
+    }
+    let request = Request::new(Verb::Sink, iri("urn:iki:store:graph-update")?)
+        .with_arg("graph", ArgRef::Inline(graph.as_bytes().to_vec()))
+        .with_arg("content", ArgRef::Inline(parts.join(" ;\n").into_bytes()));
+    match inv.issue(request).await {
+        Ok(_) => Ok(()),
+        Err(Error::Unresolved(_)) => Err(Error::NotFound(
+            "no store answers urn:iki:store:graph-update in this kernel; a host ingests by \
+             binding ikigai-store beside this space"
+                .to_string(),
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+/// The endpoint at [`INGEST_TEMPLATE`].
+pub(crate) struct IngestEndpoint;
+
+#[async_trait]
+impl Endpoint for IngestEndpoint {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        let source = inv
+            .bindings
+            .get("s")
+            .ok_or_else(|| Error::MissingArgument("s".to_string()))?;
+        check_name("name", source).map_err(|e| match e {
+            Error::InvalidArgument { detail, .. } => Error::InvalidArgument {
+                name: "s".to_string(),
+                detail,
+            },
+            e => e,
+        })?;
+        let graph = source_graph(source);
+        let record = record_graph(source);
+        // Every grant before anything is read: the source, and the store graphs written.
+        let mut lacking = Vec::new();
+        for scope in [
+            source_scope(source),
+            format!("{STORE_GRAPH_WRITE_PREFIX}{graph}"),
+            format!("{STORE_GRAPH_WRITE_PREFIX}{record}"),
+            format!("{STORE_GRAPH_READ_PREFIX}{record}"),
+        ] {
+            if !inv.capability.allows(&scope) {
+                lacking.push(format!("`{scope}`"));
+            }
+        }
+        if !lacking.is_empty() {
+            return Err(Error::Denied(
+                format!(
+                    "ingesting the source `{source}` takes {}",
+                    lacking.join(", ")
+                )
+                .into(),
+            ));
+        }
+        let config = read_config(inv, source).await?;
+        let Some(base) = config.base.clone() else {
+            return Err(Error::Endpoint(format!(
+                "source `{source}` holds no documents: knowledge/source/{source}.ttl must state \
+                 `<> <{DOCUMENT_BASE}> <iri>` to be ingested"
+            )));
+        };
+        // The mapping before any document: a caller who may not read it is refused first.
+        if let Some(mapping) = &config.mapping {
+            read_mapping(inv, source, mapping).await?;
+        }
+        let ids = documents(inv, source, &base, &config.include).await?;
+        let (recorded, recorded_mode) = read_record(inv, &record).await?;
+        // What each document states now, lifted under the caller's capability.
+        let mut now: BTreeMap<String, Recorded> = BTreeMap::new();
+        for id in &ids {
+            let alias = document_iri(source, id);
+            let triples = lift_of(inv, &alias, source, &config).await?;
+            if let Some(t) = triples.iter().find(|t| {
+                matches!(t.subject, NamedOrBlankNode::BlankNode(_))
+                    || matches!(t.object, Term::BlankNode(_))
+            }) {
+                return Err(Error::Endpoint(format!(
+                    "the lift of `{alias}` has a blank node in `{t}`, which no later ingest \
+                     could remove exactly: nothing was written; have the lift or the mapping \
+                     name every resource with an IRI"
+                )));
+            }
+            let bytes = inv.source(&iri(&alias)?).await?.bytes;
+            let revision = format!(
+                "{}{}",
+                crate::REVISION_ALGORITHM,
+                blake3::hash(&bytes).to_hex()
+            );
+            now.insert(
+                alias,
+                Recorded {
+                    revision,
+                    statements: lines(&triples),
+                },
+            );
+        }
+        let (mut added, mut replaced, mut removed, mut unchanged) = (0, 0, 0, 0);
+        let mut deleted: BTreeSet<String> = BTreeSet::new();
+        let mut inserted: BTreeSet<String> = BTreeSet::new();
+        let mut record_delete: BTreeSet<String> = BTreeSet::new();
+        let mut record_insert: BTreeSet<String> = BTreeSet::new();
+        // What some current document states: never deleted, whoever stated it before.
+        let stated: BTreeSet<&String> = now.values().flat_map(|r| &r.statements).collect();
+        for (alias, current) in &now {
+            match recorded.get(alias) {
+                Some(before) if before == current => unchanged += 1,
+                before => {
+                    if before.is_some() {
+                        replaced += 1;
+                    } else {
+                        added += 1;
+                    }
+                    let old = before.cloned().unwrap_or_default();
+                    for s in old.statements.difference(&current.statements) {
+                        if !stated.contains(s) {
+                            deleted.insert(s.clone());
+                        }
+                    }
+                    inserted.extend(current.statements.difference(&old.statements).cloned());
+                    if before.is_some() {
+                        record_delete.extend(record_lines(alias, &old));
+                    }
+                    record_insert.extend(record_lines(alias, current));
+                }
+            }
+        }
+        for (alias, before) in &recorded {
+            if now.contains_key(alias) {
+                continue;
+            }
+            removed += 1;
+            for s in &before.statements {
+                if !stated.contains(s) {
+                    deleted.insert(s.clone());
+                }
+            }
+            record_delete.extend(record_lines(alias, before));
+        }
+        // The mode is recorded on the source's own IRI, and answered below.
+        let mode = Triple::new(
+            NamedNode::new_unchecked(source_iri(source)),
+            NamedNode::new_unchecked(MODE),
+            NamedNode::new_unchecked(config.mode),
+        )
+        .to_string();
+        if recorded_mode.as_ref() != Some(&mode) {
+            record_delete.extend(recorded_mode);
+            record_insert.insert(mode);
+        }
+        // The documents' graph first, then the record: a record that failed to land leaves
+        // a revision that differs, so the next ingest redoes exactly that document.
+        update(inv, &graph, &deleted, &inserted).await?;
+        update(inv, &record, &record_delete, &record_insert).await?;
+        let documents = now.len();
+        let noun = if documents == 1 {
+            "document"
+        } else {
+            "documents"
+        };
+        let body = format!(
+            "ingest {source}: {documents} {noun} into {graph}, mode {}\n\
+             added {added}, replaced {replaced}, removed {removed}, unchanged {unchanged}\n\
+             statements inserted {}, deleted {}\n",
+            config.mode_name(),
+            inserted.len(),
+            deleted.len()
+        );
+        Ok(Representation::new(ReprType::new(TEXT), body.into_bytes()))
+    }
+
+    fn describe(&self) -> Description {
+        Description::new(INGEST_ID)
+            .title("Knowledge source ingest")
+            .summary(
+                "Sink: bring the store's named graph urn:knowledge:graph:source:{s} in step \
+                 with the source's documents (under its knowledge:documentBase, as its \
+                 knowledge:include globs take them), each lifted as \
+                 urn:knowledge:lift:document:{d} answers it. A document whose revision or \
+                 lift changed has exactly its own statements replaced; a document that is \
+                 gone has them removed; a statement another document still states stays. \
+                 Each document's revision and statements are recorded in \
+                 urn:knowledge:record:source:{s}. Running it twice changes nothing. Never \
+                 writes a file: the declaration's knowledge:mode is answered, and enforced by \
+                 whatever writes. Answers what it did as counts, text/plain. Takes \
+                 urn:cap:knowledge:read:source:name:{s}, \
+                 urn:cap:store:write:graph:<both graphs>, \
+                 urn:cap:store:read:graph:<the record>, and what each lift takes.",
+            )
+            .verb(Verb::Sink)
+            .verb(Verb::Meta)
+            .requires(SOURCE_READ)
+            .requires(FS_READ)
+            .requires(STORE_GRAPH_READ)
+            .requires(STORE_GRAPH_WRITE)
+            .input(
+                ArgSpec::new("s")
+                    .summary("the source's name: the file knowledge/source/{s}.ttl")
+                    .class(XSD_STRING)
+                    .binding(),
+            )
+            .output(TEXT)
+    }
+}

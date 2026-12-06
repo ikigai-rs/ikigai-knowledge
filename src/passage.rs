@@ -282,6 +282,29 @@ pub(crate) async fn read_optional(inv: &Invocation<'_>, document: &str) -> Resul
     }
 }
 
+/// The passages of `document`, whose text is `text`, under a rule of `max` characters:
+/// the blocks its lift gives with character ranges, when it is a source's document whose
+/// source declares a lift or a mapping and the lift gives any; otherwise the paragraph rule.
+async fn passages(
+    inv: &Invocation<'_>,
+    document: &str,
+    text: &str,
+    max: usize,
+) -> Result<Vec<(usize, usize)>> {
+    if let Some((source, _)) = split_alias(document) {
+        // The alias read above already took the source's grant.
+        let config = crate::lift::read_config(inv, source).await?;
+        if config.lift.is_some() || config.mapping.is_some() {
+            let lifted = crate::lift::lift_of(inv, document, source, &config).await?;
+            let blocks = crate::lift::blocks(&lifted, text.chars().count());
+            if !blocks.is_empty() {
+                return Ok(blocks);
+            }
+        }
+    }
+    Ok(chunk(text, max))
+}
+
 /// The characters of `text` from `start` to `end`, end exclusive.
 pub(crate) fn slice(text: &str, start: usize, end: usize) -> String {
     text.chars()
@@ -347,7 +370,7 @@ impl Endpoint for ChunkEndpoint {
         let max = read_rule(inv, &name).await?;
         let text = read_document(inv, &document).await?;
         let mut out = String::new();
-        for (start, end) in chunk(&text, max) {
+        for (start, end) in passages(inv, &document, &text, max).await? {
             out.push_str(&passage_iri(&document, start, end));
             out.push('\n');
         }
