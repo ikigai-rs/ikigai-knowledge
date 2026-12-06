@@ -303,9 +303,11 @@ fn an_ingest_stopped_at_any_update_is_repaired_by_the_next() {
 
 /// The files' state after a stop: which documents exist, at which version.
 type Files = Vec<(String, usize)>;
+/// One change to the files.
+type Change = fn(&Host, &mut Files);
 
 /// Each change made to the files after a stopped run, before the one clean run.
-fn changes() -> Vec<(&'static str, fn(&Host, &mut Files))> {
+fn changes() -> Vec<(&'static str, Change)> {
     fn set(h: &Host, files: &mut Files, id: &str, v: usize) {
         put(h, id, v);
         files.retain(|(f, _)| f != id);
