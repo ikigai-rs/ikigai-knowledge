@@ -163,11 +163,12 @@ words, the tests pin those lines exactly, and this file says what has not been t
 - **A document's lift and structure** (`urn:knowledge:lift:document:{d}`,
   `urn:knowledge:structure:document:{d}`): Turtle by default (the lift) and N-Triples, for
   programs; people read them in an editor or through a client.
-- **Ingest's answer** (a `Sink` on `urn:knowledge:graph:source:{s}`, `text/plain`): three
+- **Ingest's answer** (a `Sink` on `urn:knowledge:graph:source:{s}`, `text/plain`): four
   lines, `ingest {s}: {n} document(s) into {graph}, mode {Mirror|Seed|Read}`, then
   `added {n}, replaced {n}, removed {n}, unchanged {n}`, then
-  `statements inserted {n}, deleted {n}`. A second ingest with nothing changed answers the
-  same three lines with every count but `unchanged` at 0.
+  `statements inserted {n}, deleted {n}`, then
+  `left out {n}: a document whose name holds a comma cannot be lifted`. A second ingest with
+  nothing changed answers the same four lines with every count but `unchanged` at 0.
 - **Their refusals**: a document that is not a source's (`InvalidArgument` naming `d`); a
   document of a source that declares no lift and is not RDF (`NotFound` saying the source
   declares no lift and naming the type it is served as); a lift or mapping the caller may not
@@ -177,7 +178,11 @@ words, the tests pin those lines exactly, and this file says what has not been t
   file and the term); a caller without a grant ingest takes (`Denied` naming every scope
   missing); a lift with a blank node, or a source past 10000 documents (refused, saying nothing
   was written); no SPARQL engine, lift or store in the kernel (`NotFound` saying what the host
-  binds).
+  binds); any verb but `Sink` on the source graph (`Unsupported`, saying only Sink runs
+  ingest); a `Sink` with `content=` (`InvalidArgument` naming `content`, saying ingest takes
+  none); a document name with a comma (`InvalidArgument`, saying a SPARQL engine reads it as
+  two graphs and to rename the document); RDF past 8 MiB or nested past 64 (refused, saying it
+  was refused, not cut, or refused before any parse).
 - **Self-description**: the endpoint's title, summary and argument summary, which a catalog, an
   MCP tool list or a person reading Meta sees.
 
@@ -325,6 +330,7 @@ and before any conformance claim.
 | 2026-11-25 | The prompt, the ontology, the draft's and the verdict's faces and refusals (ledger #3858) | `tests/draft.rs` and the conformance walk over fifteen endpoints |
 | 2026-11-27 | The refusal of a kept revision's text to a caller who may not read its document (ledger #3858) | `tests/draft.rs`: `the_kept_revision_answers_only_its_document_and_only_a_caller_who_may_read_it` |
 | 2026-11-27 | The verdict's `judged passage` line, naming the passage as of its document's revision (ledger #3858) | `tests/draft.rs`: `a_verdict_cites_the_passage_as_of_the_revision_the_person_judged` |
+| 2026-12-06 | Ingest's fourth line (documents left out), and refusals of a verb but Sink, of `content=`, of a name with a comma and of deep or large RDF (ledger #4800, review 1) | `tests/lift.rs` and `tests/ingest_scale.rs` |
 | 2026-12-06 | A document's lift and structure, ingest's three lines and their refusals (ledger #4800) | `tests/lift.rs` and the conformance walk over eighteen endpoints |
 
 ## References
