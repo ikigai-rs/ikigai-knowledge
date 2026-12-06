@@ -45,6 +45,13 @@ ikigai-store = "0.7.1"
 # opens no file itself (Hypothesis H). 0.7.0 is its core-0.5 release.
 # ⚠ `"0.7.0"` is `<0.8.0`.
 ikigai-fs = "0.7.0"
+# The QUIC transport and the mount that puts a peer's kernel beside a host's own, so
+# `tests/peer.rs` runs a corpus over a store in ANOTHER kernel, two kernels in one test
+# process, and pins which store a corpus means today (docs/design/corpus-over-a-peer.md).
+# DEV-dependencies only: which peer a host mounts, and how, is the host's choice. Both are
+# on core 0.5. ⚠ `"0.7.0"` is `<0.8.0` and `"0.8.0"` is `<0.9.0`.
+ikigai-quic = "0.7.0"
+ikigai-resolve = "0.8.0"
 # The module recipe as one test (`tests/conformance.rs`). 0.16.0 is the conformance on
 # core 0.5; every check runs by default since 0.12.0. ⚠ `"0.16.0"` is `<0.17.0`.
 ikigai-conformance = "0.16.0"
