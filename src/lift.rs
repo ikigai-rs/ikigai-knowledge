@@ -740,9 +740,16 @@ struct Recorded {
 impl Recorded {
     /// The one revision the record states, or `None` when the document is pending: a run
     /// stopped between naming its statements and settling them.
+    ///
+    /// A settled revision carries the digest of the statements it settled, so a record a stop
+    /// left with a stray statement chunk, or short of one, reads as pending, never as settled.
     fn revision(&self) -> Option<&str> {
         match self.revisions.iter().collect::<Vec<_>>().as_slice() {
-            [one] if !one.is_empty() => Some(one.as_str()),
+            [one] => {
+                let (revision, digest) = one.split_once(' ')?;
+                (!revision.is_empty() && digest == statements_digest(&self.statements))
+                    .then_some(revision)
+            }
             _ => None,
         }
     }
@@ -757,6 +764,16 @@ struct Current {
 /// The revision a pending document is recorded with: no revision matches it.
 const PENDING: &str = "";
 
+/// The digest a settled revision states of its document's statements.
+fn statements_digest(statements: &BTreeSet<String>) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for s in statements {
+        hasher.update(s.as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
 /// The statements as N-Triples lines, without their final ` .`.
 fn lines(triples: &[Triple]) -> BTreeSet<String> {
     triples.iter().map(|t| t.to_string()).collect()
@@ -768,11 +785,18 @@ const RECORD_CHUNK_BYTES: usize = 64 * 1024;
 /// The most bytes one update ingest sends the store: under ikigai-store's 1 MiB bound on
 /// SPARQL text, with room for the update's own words.
 pub const UPDATE_BYTES: usize = 512 * 1024;
-/// How many revision statements one read of the record takes.
-const RECORD_PAGE_REVISIONS: usize = 2_000;
-/// How many `knowledge:statements` literals one read of the record takes: at most
-/// [`RECORD_CHUNK_BYTES`] each, so a page stays well under the store's 16 MiB answer bound.
-const RECORD_PAGE_CHUNKS: usize = 64;
+/// The most bytes one read of the record answers, half the store's 16 MiB answer bound.
+const RECORD_PAGE_BYTES: usize = 8 * 1024 * 1024;
+/// The most bytes one statement of the record takes as N-Triples: a statement whose record
+/// line would be longer is left out of the ingest and counted, so every record line fits one
+/// update and [`RECORD_PAGE_LINES`] of them fit one page.
+const RECORD_LINE_BYTES: usize = UPDATE_BYTES;
+/// How many record statements one read takes: as many as fit [`RECORD_PAGE_BYTES`] at the
+/// longest a record line can be, so a page is bounded by bytes whatever the lines hold.
+const RECORD_PAGE_LINES: usize = RECORD_PAGE_BYTES / (RECORD_LINE_BYTES + 1024);
+/// How many characters of a record literal a page's key holds: a whole revision, or a chunk's
+/// opening digest line, so no two literals of one document share a key.
+const RECORD_KEY_CHARS: usize = 160;
 
 /// The record's statements about `alias` at `revision` stating `statements`.
 fn record_lines(alias: &str, revision: &str, statements: &BTreeSet<String>) -> BTreeSet<String> {
@@ -790,26 +814,64 @@ fn record_lines(alias: &str, revision: &str, statements: &BTreeSet<String>) -> B
         Triple::new(
             subject.clone(),
             NamedNode::new_unchecked(REVISION),
-            Literal::new_simple_literal(revision),
+            Literal::new_simple_literal(if revision == PENDING {
+                PENDING.to_string()
+            } else {
+                format!("{revision} {}", statements_digest(statements))
+            }),
         )
         .to_string(),
     );
+    // Each chunk opens with a comment line naming its own digest, so the chunks of one
+    // document differ in their first characters: the key a record page resumes after.
+    let headed = |chunk: &str| format!("# {}\n{chunk}", blake3::hash(chunk.as_bytes()).to_hex());
     let mut chunk = String::new();
     for s in statements {
         if !chunk.is_empty() && chunk.len() + s.len() + 3 > RECORD_CHUNK_BYTES {
-            out.insert(literal(&chunk));
+            out.insert(literal(&headed(&chunk)));
             chunk.clear();
         }
         chunk.push_str(s);
         chunk.push_str(" .\n");
     }
     if !chunk.is_empty() {
-        out.insert(literal(&chunk));
+        out.insert(literal(&headed(&chunk)));
     }
     out
 }
 
-/// Every statement of `graph` with `predicate`, read in pages of `page`, in a stable order.
+/// A SPARQL string literal holding `text`.
+fn sparql_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The key a record page resumes after: the subject and the literal's first characters.
+fn record_key(t: &Triple) -> (String, String) {
+    let subject = match &t.subject {
+        NamedOrBlankNode::NamedNode(n) => n.as_str().to_string(),
+        other => other.to_string(),
+    };
+    let object = match &t.object {
+        Term::Literal(l) => l.value(),
+        Term::NamedNode(n) => n.as_str(),
+        _ => "",
+    };
+    (subject, object.chars().take(RECORD_KEY_CHARS).collect())
+}
+
+/// Every statement of `graph` with `predicate`, read in pages of `page`, each resuming after
+/// the last key the one before it read, never at an offset.
 async fn read_paged(
     inv: &Invocation<'_>,
     graph: &str,
@@ -817,10 +879,19 @@ async fn read_paged(
     page: usize,
 ) -> Result<Vec<Triple>> {
     let mut out = Vec::new();
-    for offset in (0..).map(|n: usize| n * page) {
+    let mut after: Option<(String, String)> = None;
+    loop {
+        let key = format!("SUBSTR(STR(?o), 1, {RECORD_KEY_CHARS})");
+        let filter = match &after {
+            None => String::new(),
+            Some((s, o)) => {
+                let (s, o) = (sparql_string(s), sparql_string(o));
+                format!(" FILTER(STR(?s) > {s} || (STR(?s) = {s} && {key} > {o}))")
+            }
+        };
         let query = format!(
-            "CONSTRUCT {{ ?s <{predicate}> ?o }} WHERE {{ ?s <{predicate}> ?o }} \
-             ORDER BY ?s ?o LIMIT {page} OFFSET {offset}"
+            "CONSTRUCT {{ ?s <{predicate}> ?o }} WHERE {{ ?s <{predicate}> ?o{filter} }} \
+             ORDER BY STR(?s) {key} LIMIT {page}"
         );
         let triples = match crate::graph::construct(inv, &[graph.to_string()], &query).await {
             Ok(t) => t,
@@ -835,8 +906,9 @@ async fn read_paged(
             Err(e) => return Err(e),
         };
         let last = triples.len() < page;
+        after = triples.iter().map(record_key).max();
         out.extend(triples);
-        if last {
+        if last || after.is_none() {
             break;
         }
     }
@@ -850,13 +922,13 @@ async fn read_record(
     record: &str,
 ) -> Result<(BTreeMap<String, Recorded>, BTreeSet<String>)> {
     let mut out: BTreeMap<String, Recorded> = BTreeMap::new();
-    let modes = read_paged(inv, record, MODE, RECORD_PAGE_REVISIONS)
+    let modes = read_paged(inv, record, MODE, RECORD_PAGE_LINES)
         .await?
         .iter()
         .map(|t| t.to_string())
         .collect();
-    let revisions = read_paged(inv, record, REVISION, RECORD_PAGE_REVISIONS).await?;
-    let chunks = read_paged(inv, record, STATEMENTS, RECORD_PAGE_CHUNKS).await?;
+    let revisions = read_paged(inv, record, REVISION, RECORD_PAGE_LINES).await?;
+    let chunks = read_paged(inv, record, STATEMENTS, RECORD_PAGE_LINES).await?;
     for t in revisions.iter().chain(&chunks) {
         let (NamedOrBlankNode::NamedNode(s), Term::Literal(l)) = (&t.subject, &t.object) else {
             continue;
@@ -873,7 +945,7 @@ async fn read_record(
                 l.value()
                     .lines()
                     .map(|line| line.trim().trim_end_matches(" .").to_string())
-                    .filter(|line| !line.is_empty()),
+                    .filter(|line| !line.is_empty() && !line.starts_with('#')),
             );
         }
     }
@@ -1002,6 +1074,7 @@ impl Endpoint for IngestEndpoint {
         // What each document states now, lifted under the caller's capability.
         let mut now: BTreeMap<String, Current> = BTreeMap::new();
         let mut left_out = 0;
+        let mut too_long = 0;
         for id in &ids {
             let alias = document_iri(source, id);
             // A name no sub-request can carry is left out, read by nothing, and counted.
@@ -1026,11 +1099,22 @@ impl Endpoint for IngestEndpoint {
                 crate::REVISION_ALGORITHM,
                 blake3::hash(&bytes).to_hex()
             );
+            // A statement whose record line would not fit one update is left out and counted.
+            let mut statements = lines(&triples);
+            statements.retain(|s| {
+                let fits = record_lines(&alias, PENDING, &BTreeSet::from([s.clone()]))
+                    .iter()
+                    .all(|line| line.len() + 3 <= RECORD_LINE_BYTES);
+                if !fits {
+                    too_long += 1;
+                }
+                fits
+            });
             now.insert(
                 alias,
                 Current {
                     revision,
-                    statements: lines(&triples),
+                    statements,
                 },
             );
         }
@@ -1091,7 +1175,12 @@ impl Endpoint for IngestEndpoint {
                     deleted.insert(s.clone());
                 }
             }
-            forget.extend(before.lines.iter().cloned());
+            // Pending before its statements leave the graph, so a stop after that and a
+            // document that comes back with the same revision is redone whole, never skipped.
+            let pending = record_lines(alias, PENDING, &before.statements);
+            pend_delete.extend(before.lines.difference(&pending).cloned());
+            forget.extend(before.lines.union(&pending).cloned());
+            pend_insert.extend(pending);
         }
         // The mode is recorded on the source's own IRI, and answered below.
         let mode = Triple::new(
@@ -1111,7 +1200,8 @@ impl Endpoint for IngestEndpoint {
         // In an order from which the next ingest recovers wherever this one stops, so the
         // documents' graph never holds a statement the record does not name:
         // 1. the record names each changed document's old and new statements, pending, so
-        //    its revision matches nothing and the next ingest redoes it whole;
+        //    its revision matches nothing and the next ingest redoes it whole; a removed
+        //    document is made pending too, so one that comes back is redone whole;
         // 2. the documents' graph: what no current document states is deleted, what one
         //    states inserted;
         // 3. the record settles each changed document at its revision, then forgets each
@@ -1139,7 +1229,9 @@ impl Endpoint for IngestEndpoint {
             "ingest {source}: {documents} {noun} into {graph}, mode {}\n\
              added {added}, replaced {replaced}, removed {removed}, unchanged {unchanged}\n\
              statements inserted {}, deleted {}\n\
-             left out {left_out}: a document whose name holds a comma cannot be lifted\n",
+             left out {left_out}: a document whose name holds a comma cannot be lifted\n\
+             left out {too_long} statements: each longer than the {RECORD_LINE_BYTES} bytes one \
+             update holds\n",
             config.mode_name(),
             inserted.len(),
             deleted.len()

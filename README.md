@@ -331,6 +331,7 @@ sink   urn:knowledge:graph:source:notes
   added 0, replaced 1, removed 0, unchanged 2
   statements inserted 2, deleted 2
   left out 0: a document whose name holds a comma cannot be lifted
+  left out 0 statements: each longer than the 524288 bytes one update holds
   ```
 
   Only `Sink` runs ingest: `Source`, `Exists`, `Delete` and every other verb on that name are

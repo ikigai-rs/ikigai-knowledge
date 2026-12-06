@@ -103,10 +103,19 @@ fn host(tag: &str) -> Host {
 }
 
 /// Five statements, all its own: the document's id in each.
+/// A document whose id starts with `big` pads each statement to 100 KiB, so one step of the
+/// write order spans several updates and a stop can land inside it.
 fn document(id: &str, version: usize) -> String {
+    let pad = if id.starts_with("big") {
+        "x".repeat(100 * 1024)
+    } else {
+        String::new()
+    };
     (0..5)
         .map(|n| {
-            format!("<urn:test:doc:{id}> <urn:test:p{n}> \"{id} statement {n} v{version}\" .\n")
+            format!(
+                "<urn:test:doc:{id}> <urn:test:p{n}> \"{id} statement {n} v{version}{pad}\" .\n"
+            )
         })
         .collect()
 }
@@ -290,4 +299,143 @@ fn an_ingest_stopped_at_any_update_is_repaired_by_the_next() {
             "{stop}: {again}"
         );
     }
+}
+
+/// The files' state after a stop: which documents exist, at which version.
+type Files = Vec<(String, usize)>;
+
+/// Each change made to the files after a stopped run, before the one clean run.
+fn changes() -> Vec<(&'static str, fn(&Host, &mut Files))> {
+    fn set(h: &Host, files: &mut Files, id: &str, v: usize) {
+        put(h, id, v);
+        files.retain(|(f, _)| f != id);
+        files.push((id.to_string(), v));
+    }
+    fn drop(h: &Host, files: &mut Files, id: &str) {
+        remove(h, id);
+        files.retain(|(f, _)| f != id);
+    }
+    vec![
+        ("nothing", |_, _| {}),
+        ("the removed document comes back", |h, f| {
+            set(h, f, "b.ttl", 0)
+        }),
+        ("the edited document goes back", |h, f| {
+            set(h, f, "big.ttl", 0)
+        }),
+        ("the edited document is edited again", |h, f| {
+            set(h, f, "big.ttl", 2)
+        }),
+        ("the added document goes", |h, f| drop(h, f, "d.ttl")),
+        ("an untouched document goes", |h, f| drop(h, f, "c.ttl")),
+        ("an untouched document is edited", |h, f| {
+            set(h, f, "c.ttl", 1)
+        }),
+        ("every change undone", |h, f| {
+            set(h, f, "b.ttl", 0);
+            set(h, f, "big.ttl", 0);
+            drop(h, f, "d.ttl");
+        }),
+    ]
+}
+
+/// A host with three documents ingested, then `big.ttl` edited, `b.ttl` removed and `d.ttl`
+/// added: the changing run's files.
+fn changing(tag: &str) -> (Host, Files) {
+    let h = host(tag);
+    for id in ["big.ttl", "b.ttl", "c.ttl"] {
+        put(&h, id, 0);
+    }
+    ingest(&h).unwrap();
+    put(&h, "big.ttl", 1);
+    remove(&h, "b.ttl");
+    put(&h, "d.ttl", 0);
+    let files = vec![
+        ("big.ttl".to_string(), 1),
+        ("c.ttl".to_string(), 0),
+        ("d.ttl".to_string(), 0),
+    ];
+    (h, files)
+}
+
+/// Review 2, part B: after a stop at any update, followed by any change to the files, one
+/// clean run leaves the graph equal to what the files state, and a run after it does nothing.
+#[test]
+fn after_a_stop_at_any_update_and_any_change_one_clean_run_makes_the_graph_the_files() {
+    let total = {
+        let (h, _) = changing("ingest-change-count");
+        let before = h.calls.load(Ordering::SeqCst);
+        ingest(&h).unwrap();
+        h.calls.load(Ordering::SeqCst) - before
+    };
+    assert!(
+        total >= 8,
+        "the big document spans several updates: {total}"
+    );
+    let mut short = Vec::new();
+    for stop in 1..=total {
+        for (what, change) in changes() {
+            let (h, mut files) = changing("ingest-change");
+            h.fail_at
+                .store(h.calls.load(Ordering::SeqCst) + stop, Ordering::SeqCst);
+            let err = ingest(&h).unwrap_err();
+            assert!(err.to_string().contains("stopped by the test"), "{err}");
+            h.fail_at.store(0, Ordering::SeqCst);
+            change(&h, &mut files);
+            ingest(&h).unwrap();
+            if stored(&h, &source_graph("docs")) != expected(&files) {
+                short.push(format!("stop at update {stop} of {total}, then {what}"));
+                continue;
+            }
+            let again = ingest(&h).unwrap();
+            assert!(
+                again.contains("added 0, replaced 0, removed 0")
+                    && again.contains("inserted 0, deleted 0"),
+                "stop {stop}, {what}: {again}"
+            );
+        }
+    }
+    assert!(
+        short.is_empty(),
+        "the graph is not what the files state after:\n{}",
+        short.join("\n")
+    );
+}
+
+/// Review 2, part B: the record is read in pages bounded by bytes, resumed by key. Forty-five
+/// statements of 400 KiB are 18 MiB of record, more than one store answer holds; a statement
+/// longer than one update holds is left out and counted, never sent.
+#[test]
+fn a_record_of_long_statements_is_read_in_pages_and_one_too_long_is_left_out() {
+    let h = host("ingest-long");
+    let long = "y".repeat(400 * 1024);
+    for n in 0..45 {
+        std::fs::write(
+            h.scratch.knowledge().join(format!("docs/l{n:02}.ttl")),
+            format!("<urn:test:doc:l{n:02}> <urn:test:p> \"{long}\" .\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        h.scratch.knowledge().join("docs/over.ttl"),
+        format!(
+            "<urn:test:doc:over> <urn:test:p> \"{}\" .\n<urn:test:doc:over> <urn:test:q> \"short\" .\n",
+            "z".repeat(600 * 1024)
+        ),
+    )
+    .unwrap();
+    let first = ingest(&h).expect("long statements are ingested");
+    assert!(
+        first.contains("added 46") && first.contains("statements inserted 46, deleted 0"),
+        "{first}"
+    );
+    assert!(
+        first.contains("left out 1 statements: each longer than the 524288 bytes one update holds"),
+        "{first}"
+    );
+    let again = ingest(&h).expect("the record is read back");
+    assert!(
+        again.contains("unchanged 46") && again.contains("inserted 0, deleted 0"),
+        "{again}"
+    );
 }

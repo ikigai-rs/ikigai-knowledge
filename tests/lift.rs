@@ -363,7 +363,8 @@ fn ingest_lifts_each_included_document_and_a_second_ingest_does_nothing() {
         "ingest notes: 3 documents into urn:knowledge:graph:source:notes, mode Mirror\n\
          added 3, replaced 0, removed 0, unchanged 0\n\
          statements inserted 13, deleted 0\n\
-         left out 0: a document whose name holds a comma cannot be lifted\n",
+         left out 0: a document whose name holds a comma cannot be lifted\n\
+         left out 0 statements: each longer than the 524288 bytes one update holds\n",
         "{first}"
     );
     let graph = stored(&h, &source_graph("notes"));
@@ -380,7 +381,8 @@ fn ingest_lifts_each_included_document_and_a_second_ingest_does_nothing() {
         "ingest notes: 3 documents into urn:knowledge:graph:source:notes, mode Mirror\n\
          added 0, replaced 0, removed 0, unchanged 3\n\
          statements inserted 0, deleted 0\n\
-         left out 0: a document whose name holds a comma cannot be lifted\n"
+         left out 0: a document whose name holds a comma cannot be lifted\n\
+         left out 0 statements: each longer than the 524288 bytes one update holds\n"
     );
     assert_eq!(stored(&h, &source_graph("notes")), graph, "nothing changed");
     // Nothing changed, so every lift was served from the cache.
@@ -884,6 +886,23 @@ fn deep_case() {
         "the declaration: {message}"
     );
     println!("deep refused: the declaration");
+    // The declaration's own name reaches `Declaration::parse` with no `read_turtle` before it.
+    let err = issue(
+        &kernel,
+        request(
+            Verb::Source,
+            &format!("{}deepdecl", ikigai_knowledge::SOURCE_PREFIX),
+            &[],
+        ),
+        &cap,
+    )
+    .unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains("knowledge/source/deepdecl.ttl nests its RDF triple terms"),
+        "the declaration's own name: {message}"
+    );
+    println!("deep refused: the declaration's own name");
 }
 
 #[test]
