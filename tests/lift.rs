@@ -1711,9 +1711,16 @@ fn the_ingest_self_description_names_its_listing_refusals_and_what_it_counts() {
         "two listings differ in length",
         "no last segment",
         "left out of the documents lifted in this run",
+        "a glob that does not parse or is longer than 1024 bytes",
+        "a structure or a mapped answer past 10000 statements, RDF past 8 MiB",
     ] {
         assert!(catalog.contains(words), "the catalog lacks {words}");
     }
+    // What ingest leaves out is not also listed as refused.
+    assert!(
+        !catalog.contains("a structure or a lift past 10000 statements or with a blank"),
+        "the catalog still refuses what it leaves out"
+    );
 }
 
 /// Run E, item 1: what is true today, measured with a caller that lacks the lift's grant. Held
@@ -1967,4 +1974,120 @@ fn a_bad_turtle_document_of_a_source_with_no_lift_is_left_out_and_counted() {
         stored(&h, &source_graph("notes")),
         vec!["<urn:x:a> <urn:x:p> \"good\" .".to_string()]
     );
+}
+
+// ------------------------------------------------------------- review 11
+
+/// Review 11 item 1: an engine that refuses a mapped answer past its byte bound has no typed
+/// value that tells it from any other refusal, so the whole ingest is refused, nothing is
+/// written, and the refusal is an `Endpoint` one, not an `InvalidArgument` on an argument the
+/// caller never gave.
+#[test]
+fn an_engine_refusal_of_a_mapped_answer_refuses_the_ingest_with_a_kind_true_for_its_caller() {
+    let bound = ikigai_sparql::budget::AnswerBound::new(100_000, 2_048).unwrap();
+    let sparql = ikigai_sparql::space_with_bounds(std::time::Duration::from_secs(30), bound);
+    let long = format!("CONCAT({})", vec!["?l"; 200].join(", "));
+    let mapping = format!(
+        "CONSTRUCT {{ ?b <urn:test:n> ?long }} WHERE {{ ?b <urn:test:line> ?l . \
+         BIND({long} AS ?long) }}"
+    );
+    let h = host_sparql("lift-engine-refusal", &mapping, false, sparql);
+    let err = ingest(&h, &caller(&h, &[])).unwrap_err();
+    assert!(matches!(err, Error::Endpoint(_)), "{err:?}");
+    let message = err.to_string();
+    assert!(
+        message.contains("refused to run the mapping")
+            && message.contains("refuses the whole ingest, with nothing written"),
+        "{message}"
+    );
+    assert!(stored(&h, &source_graph("notes")).is_empty());
+}
+
+/// Review 11 item 3: a glob too big to compile matches nothing in `glob_matches`, and refuses a
+/// declaration in words, each at once and without a panic.
+#[test]
+fn a_glob_past_the_bound_matches_nothing_and_refuses_a_declaration() {
+    let started = std::time::Instant::now();
+    for unit in ["?", "a"] {
+        let glob = format!("{}*", unit.repeat(1_500_000));
+        assert!(!ikigai_knowledge::glob_matches(&glob, "a"));
+    }
+    assert!(!ikigai_knowledge::glob_matches(
+        &format!("{}*", "a".repeat(1024)),
+        "a"
+    ));
+    assert!(ikigai_knowledge::glob_matches(
+        &"a".repeat(1024),
+        &"a".repeat(1024)
+    ));
+    // What the README says of `?` and of a literal `[`.
+    assert!(!ikigai_knowledge::glob_matches("?.txt", "é.txt"));
+    assert!(ikigai_knowledge::glob_matches("\\[a].txt", "[a].txt"));
+    let h = host("lift-huge-glob");
+    let glob = format!("{}*", "a".repeat(1_500_000));
+    h.scratch
+        .declare("notes", &DECLARATION.replace("**/*.txt", &glob));
+    let message = ingest(&h, &caller(&h, &[])).unwrap_err().to_string();
+    assert!(
+        message.contains("which is not a glob") && message.contains("more than the 1024"),
+        "{}",
+        &message[..message.len().min(400)]
+    );
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+}
+
+/// Review 11 item 4: a document that turns bad keeps its statements and is recorded pending, so
+/// that when its file returns to the revision it was settled at, it is lifted again, not skipped.
+#[test]
+fn a_kept_document_is_recorded_pending_and_lifted_again_when_it_returns() {
+    let h = host_uncached("lift-kept-pending");
+    let cap = caller(&h, &[]);
+    ingest(&h, &cap).unwrap();
+    edit(&h, "notes/a.txt", "Alpha \"one.\n");
+    let answer = ingest(&h, &cap).unwrap();
+    assert!(answer.contains("1 that could not be lifted"), "{answer}");
+    let alias = document_iri("notes", "a.txt");
+    let record = stored(&h, &record_graph("notes"));
+    let revision = format!("<{alias}> <https://ikigai-rs.dev/ns/knowledge#revision> ");
+    assert!(
+        record.iter().any(|l| l == &format!("{revision}\"\" .")),
+        "no pending revision line: {record:?}"
+    );
+    // Back to the text it was settled at: lifted again (and only it).
+    edit(&h, "notes/a.txt", "Alpha one.\n\nAlpha two.\n");
+    let before = h.lifts.load(Ordering::SeqCst);
+    let answer = ingest(&h, &cap).unwrap();
+    assert_eq!(h.lifts.load(Ordering::SeqCst), before + 1, "{answer}");
+    assert!(answer.contains("replaced 1"), "{answer}");
+}
+
+/// Review 11 item 4: a kept document's statements count as stated, so removing the other
+/// documents in the same run does not delete a statement the kept one shares with them.
+#[test]
+fn a_kept_documents_statements_survive_another_documents_removal_in_the_same_run() {
+    let h = host_uncached("lift-kept-stated");
+    let cap = caller(&h, &[]);
+    ingest(&h, &cap).unwrap();
+    edit(&h, "notes/a.txt", "Alpha \"one.\n");
+    for gone in ["notes/b.txt", "notes/sub/c.txt"] {
+        std::fs::remove_file(h.scratch.knowledge().join(gone)).unwrap();
+        h.kernel
+            .cut(format!("{}{gone}", ikigai_knowledge::FILE_PREFIX).as_str());
+    }
+    h.kernel.cut("urn:knowledge:file:path:notes");
+    h.kernel.cut("urn:knowledge:file:path:notes/sub");
+    let answer = ingest(&h, &cap).unwrap();
+    assert!(
+        answer.contains("removed 2") && answer.contains("1 that could not be lifted"),
+        "{answer}"
+    );
+    let graph = stored(&h, &source_graph("notes"));
+    assert!(
+        graph
+            .iter()
+            .any(|l| l == "<urn:test:corpus> <urn:test:has> \"shared\" ."),
+        "{graph:?}"
+    );
+    assert!(described(&graph, "Alpha one."), "{graph:?}");
 }

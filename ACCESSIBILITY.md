@@ -179,7 +179,10 @@ words, the tests pin those lines exactly, and this file says what has not been t
   count, saying it was refused, not cut, and to have the lift answer less or split the
   document); a mapping whose output passes 10000 statements (refused, naming the mapping and
   the count, saying it was refused, not cut, and to narrow the mapping); a SPARQL engine's own
-  refusal of a mapping's answer for its rows or bytes (passed on in the engine's words); a
+  refusal of a mapping's answer for its rows or bytes (an `Endpoint` refusal saying the engine
+  refused to run the mapping, giving the engine's words, and saying the whole ingest is refused
+  with nothing written); a glob longer than 1024 bytes (refused with the declaration, naming
+  the term and the length); a
   declaration that states a new term twice or with the wrong kind of value, or an include that
   is not a glob (refused naming the file and the term); a caller without a grant ingest takes
   (`Denied` naming every scope missing); a lift with a blank node, a source past 10000
@@ -354,6 +357,7 @@ and before any conformance claim.
 | 2026-12-07 | Ingest's two listing refusals ("the listing of <…> changed while it was read: N names and M URIs; ingest again", and a name with no last segment), and a no-change ingest, which calls no lift and runs (ledger #4800, review 7) | `tests/lift.rs`: `listings_of_different_lengths_refuse_the_ingest`, `a_no_change_ingest_does_not_call_the_lift` |
 | 2026-12-07 | Two statement caps, each in its own sentence (the structure's and the mapping's), the engine's byte or row refusal passed on in its own words, a directory more than 32 below the base, and an include that is not a glob (ledger #4800, review 10 run 3) | Pass: `tests/lift.rs`: `a_structure_past_its_cap_is_refused_in_its_own_words_whatever_the_mapping_makes`, `a_mappings_answer_refused_for_its_bytes_is_not_called_a_statement_count`, `a_mappings_output_past_the_cap_is_refused_in_words`, `a_directory_past_the_walks_depth_refuses_the_ingest_in_words`, `a_declaration_with_a_glob_that_does_not_parse_is_refused_in_words` |
 | 2026-12-07 | Ingest's fourth line now reads `left out {n}: {n} whose name holds a comma, {n} that could not be lifted`, and its self-description says a document that cannot be lifted is left out and lifted again next time (ledger #4800, review 10 run 3 item 8) | Pass: `tests/lift.rs`: `a_document_that_cannot_be_lifted_is_left_out_and_counted_and_the_rest_lands`, `a_bad_turtle_document_of_a_source_with_no_lift_is_left_out_and_counted`, and the exact lines in `ingest_lifts_each_included_document_and_a_second_ingest_does_nothing` |
+| 2026-12-07 | The engine's refusal of a mapped answer is an `Endpoint` refusal in this crate's words; a glob past 1024 bytes is refused; ingest's self-description lists what it leaves out as left out (ledger #4800) | `tests/lift.rs`: `an_engine_refusal_of_a_mapped_answer_refuses_the_ingest_with_a_kind_true_for_its_caller`, `a_glob_past_the_bound_matches_nothing_and_refuses_a_declaration`, the self-description test |
 
 ## References
 

@@ -210,7 +210,7 @@ source urn:knowledge:passage:document:urn:knowledge:file:path:docs/README.md:ran
   `InvalidArgument` naming `end`; one past the text is `NotFound` saying how many characters
   the document has. A missing document or rule is `NotFound` naming it; a rule that does not
   state `maxCharacters` exactly once, as a whole number in range, is refused naming its file.
-- **Golden threads.** Each answer is cached under the threads of the files it read: a passage
+- **Dependencies.** Each answer is cached under the threads of the files it read: a passage
   and a chunk list under the document's file, a chunk list also under the rule's. A changed
   file re-derives only its own passages, and every other document's stay cached
   (`tests/passage.rs` edits one file and shows it); a changed rule re-derives every chunk list
@@ -247,7 +247,7 @@ source urn:knowledge:chunk:document:urn:knowledge:document:source:docs:id:guide/
   declared is `NotFound` naming its file, and one that does not state `knowledge:documentBase`
   exactly once, as an IRI, is refused naming its file. A document the base does not hold is
   `NotFound` naming the alias and the target.
-- **Golden threads.** The alias is cached under the declaration's file and the target's
+- **Dependencies.** The alias is cached under the declaration's file and the target's
   thread. A changed file re-derives only the documents and passages over it
   (`tests/document.rs` edits one file and shows the other stays cached); a changed
   declaration re-derives every document of that source.
@@ -281,8 +281,11 @@ sink   urn:knowledge:graph:source:notes
   `knowledge:include` is a glob over the paths under the base, as the `globset` crate reads
   it with `/` a literal separator: `*`, `?` and `[abc]` (or `[!abc]`) stay within one
   segment, `**` as a whole segment matches any number of segments (none included), `{a,b}`
-  is either, and `\` escapes the character after it. A match takes time linear in the path,
-  whatever the pattern. A glob it cannot parse (an unclosed `[`, say) is refused, naming the
+  is either, and `\` escapes the character after it. `?` matches one byte, so it does not
+  match a non-ASCII character (`?.txt` does not match `é.txt`); a name holding a literal `[`,
+  `{` or `\` is matched by escaping it. A match takes time linear in the path, whatever the
+  pattern. A glob it cannot parse (an unclosed `[`, say), or one longer than 1,024 bytes
+  (`glob_matches` answers false for it, without compiling it), is refused, naming the
   declaration and the term. Several may be stated, and none means every document. `knowledge:mode`
   is `knowledge:Mirror`, `knowledge:Seed` or `knowledge:Read`;
   absent means `Read`. Each but `include` is stated at most once, as an IRI; otherwise the
@@ -310,7 +313,15 @@ sink   urn:knowledge:graph:source:notes
   lift, after its mapping, holds at most 10,000 statements (`LIFT_STATEMENTS`); past that
   the sentence names the mapping and the count and says to narrow the mapping. The SPARQL
   engine is asked for at most 8 MiB of answer; when it refuses (for its rows or its bytes),
-  its own sentence is passed on as it is, so a byte refusal is never called a count. Every RDF
+  its own sentence is passed on, inside this crate's own, so a byte refusal is never called a
+  count. That refusal reaches the caller as an `Endpoint` refusal that says the engine
+  refused to run the mapping, and it refuses the whole ingest with nothing written: the
+  engine reports every refusal of a query, an answer past its bound included, as
+  `InvalidArgument` on `query`, and offers no typed value that tells the one from the rest (its
+  only test reads a word of its sentence). A document whose mapped answer is past the
+  engine's bound is therefore NOT left out like one past 10,000 statements. What the engine
+  would need to offer is a typed refusal for an answer past a bound (a distinct error kind
+  or field). Every RDF
   answer this crate parses (a lift's, the mapping's, or a document that
   is already RDF), and every source declaration, is at most 8 MiB (`RDF_BYTES`) and nests
   RDF 1.2 triple terms (`<<( … )>>`, `<< … >>`) at most 64 deep, counted once per `<<`
@@ -372,7 +383,7 @@ sink   urn:knowledge:graph:source:notes
   whose name holds a comma, and those that could not be lifted. A document cannot be lifted
   when its own answer cannot be used: with no lift declared, it is not RDF or not valid RDF
   (`bad.ttl` that is not valid Turtle); with a lift, the lift answers no RDF or RDF that does
-  not parse; or its structure or its mapped answer is past a bound. Such a document is left
+  not parse; or its structure or its mapped answer is past 10,000 statements. Such a document is left
   out and the rest of the run lands; what the record had of it stays in the graph, made
   pending, so the next ingest lifts it again. Any other refusal (a grant missing, a lift or
   an engine not served, a lift that refuses the document itself, or a lift with a blank
