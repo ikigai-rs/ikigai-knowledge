@@ -923,8 +923,8 @@ fn an_ingest_lifts_only_the_documents_whose_revision_changed() {
     assert!(again.contains("unchanged 3"), "{again}");
     assert_eq!(
         h.lifts.load(Ordering::SeqCst),
-        first + 1,
-        "a no-change ingest lifts no document, and asks the lift once for the caller's grant"
+        first,
+        "a no-change ingest lifts nothing"
     );
     write(&h.scratch, "notes/b.txt", "Beta changed.\n");
     h.kernel.cut("urn:knowledge:file:path:notes/b.txt");
@@ -936,8 +936,8 @@ fn an_ingest_lifts_only_the_documents_whose_revision_changed() {
     );
     assert_eq!(
         h.lifts.load(Ordering::SeqCst),
-        first + 2,
-        "only the changed document was lifted (and the no-change ingest's one probe)"
+        first + 1,
+        "only the changed document was lifted"
     );
 }
 
@@ -964,11 +964,7 @@ fn a_changed_mapping_and_a_changed_declaration_lift_every_document_again() {
     );
     // Settled under the new mapping: nothing is lifted again.
     ingest(&h, &cap).expect("a no-change ingest");
-    assert_eq!(
-        h.lifts.load(Ordering::SeqCst),
-        first + 4,
-        "three, and the one probe"
-    );
+    assert_eq!(h.lifts.load(Ordering::SeqCst), first + 3, "three");
     // The declaration names another mapping.
     h.scratch.declare(
         "notes",
@@ -979,7 +975,7 @@ fn a_changed_mapping_and_a_changed_declaration_lift_every_document_again() {
     assert!(third.contains("unchanged 3"), "{third}");
     assert_eq!(
         h.lifts.load(Ordering::SeqCst),
-        first + 7,
+        first + 6,
         "every document was lifted again"
     );
 }
@@ -1397,10 +1393,11 @@ CONSTRUCT { ?b <urn:test:other> ?line . } WHERE { ?b <urn:test:line> ?line . }";
     );
 }
 
-/// Run B, item 2: a caller without the lift's grant gets the same answer on a first ingest, on
-/// an ingest with one changed document, and on an ingest where nothing changed.
+/// Run D, item 2: a caller without the lift's grant is denied by the first ingest and by an
+/// ingest that lifts; a no-change ingest lifts nothing, so it does not ask the lift at all
+/// (held for the owner: it does not need the lift's grant).
 #[test]
-fn a_caller_without_the_lifts_grant_is_denied_whether_or_not_a_document_changed() {
+fn a_no_change_ingest_does_not_call_the_lift() {
     let h = host_uncached("ingest-grant-always");
     let full = caller(&h, &[]);
     let without = caller(&h, &[LIFT_SCOPE]);
@@ -1409,10 +1406,9 @@ fn a_caller_without_the_lifts_grant_is_denied_whether_or_not_a_document_changed(
         "first"
     );
     ingest(&h, &full).unwrap();
-    assert!(
-        matches!(ingest(&h, &without), Err(Error::Denied(_))),
-        "no change"
-    );
+    let before = h.lifts.load(Ordering::SeqCst);
+    ingest(&h, &without).expect("a no-change ingest asks nothing of the lift");
+    assert_eq!(h.lifts.load(Ordering::SeqCst), before, "no lift call");
     write(&h.scratch, "notes/b.txt", "Beta changed.\n");
     h.kernel.cut("urn:knowledge:file:path:notes/b.txt");
     h.kernel.cut("urn:knowledge:file:path:notes");
@@ -1420,6 +1416,106 @@ fn a_caller_without_the_lifts_grant_is_denied_whether_or_not_a_document_changed(
         matches!(ingest(&h, &without), Err(Error::Denied(_))),
         "one changed"
     );
+}
+
+/// Run D, item 1: the ways the README gives to lift every document again leave the graph what a
+/// clean ingest under the new lift states: a changed mapping text, and another declared lift.
+/// (Removing the record graph is NOT one: it reads every document as added, deletes nothing.)
+#[test]
+fn the_ways_the_readme_gives_to_lift_again_leave_the_graph_right() {
+    const OTHER: &str = "PREFIX oa: <http://www.w3.org/ns/oa#>
+CONSTRUCT { ?b <urn:test:other> ?line . } WHERE { ?b <urn:test:line> ?line . }";
+    let graph = source_graph("notes");
+    let clean = {
+        let h = host_with("ingest-ways-clean", OTHER);
+        ingest(&h, &caller(&h, &[])).unwrap();
+        stored(&h, &graph)
+    };
+    // A changed mapping text.
+    let h = host_uncached("ingest-ways-mapping");
+    let cap = caller(&h, &[]);
+    ingest(&h, &cap).unwrap();
+    assert_ne!(stored(&h, &graph), clean);
+    *h.mapping.lock().unwrap() = OTHER.to_string();
+    h.kernel.cut("urn:test:mapping");
+    ingest(&h, &cap).unwrap();
+    assert_eq!(stored(&h, &graph), clean, "after a changed mapping text");
+    // Another declared lift (the stub answers alike, so the graph is the same size).
+    let h = host_uncached("ingest-ways-lift");
+    let cap = caller(&h, &[]);
+    ingest(&h, &cap).unwrap();
+    h.scratch.declare(
+        "notes",
+        &DECLARATION.replace("urn:test:lift>", "urn:test:lift2>"),
+    );
+    h.kernel.cut("urn:knowledge:file:path:source/notes.ttl");
+    ingest(&h, &cap).unwrap();
+    assert_eq!(stored(&h, &graph).len(), {
+        let h2 = host_uncached("ingest-ways-lift-clean");
+        h2.scratch.declare(
+            "notes",
+            &DECLARATION.replace("urn:test:lift>", "urn:test:lift2>"),
+        );
+        ingest(&h2, &caller(&h2, &[])).unwrap();
+        stored(&h2, &graph).len()
+    });
+}
+
+/// Run D, item 3: three documents of three 100,000-character lines; the mapping changes; the
+/// ingest is stopped at each of its last updates; the mapping is put back; one ingest leaves
+/// the graph what a clean ingest under the original mapping states. With the fingerprint
+/// written with the settled documents, the stop at the last record update fails this.
+#[test]
+fn a_stop_at_a_last_update_over_large_documents_is_repaired_when_the_mapping_is_put_back() {
+    const OTHER: &str = "PREFIX oa: <http://www.w3.org/ns/oa#>
+CONSTRUCT { ?b <urn:test:other> ?line . } WHERE { ?b <urn:test:line> ?line . }";
+    let big = |c: char| {
+        let line: String = std::iter::repeat_n(c, 100_000).collect();
+        format!("{line}\n{line}x\n{line}y\n")
+    };
+    let prepare = |tag: &str| {
+        let h = host_uncached(tag);
+        write(&h.scratch, "notes/a.txt", &big('a'));
+        write(&h.scratch, "notes/b.txt", &big('b'));
+        write(&h.scratch, "notes/sub/c.txt", &big('c'));
+        h
+    };
+    let want = {
+        let h = prepare("ingest-big-clean");
+        ingest(&h, &caller(&h, &[])).unwrap();
+        stored(&h, &source_graph("notes"))
+    };
+    let count = {
+        let h = prepare("ingest-big-count");
+        let cap = caller(&h, &[]);
+        ingest(&h, &cap).unwrap();
+        *h.mapping.lock().unwrap() = OTHER.to_string();
+        h.kernel.cut("urn:test:mapping");
+        let before = h.calls.load(Ordering::SeqCst);
+        ingest(&h, &cap).unwrap();
+        h.calls.load(Ordering::SeqCst) - before
+    };
+    assert!(count >= 6, "{count}");
+    for stop in (count - 2)..=count {
+        let h = prepare("ingest-big-stop");
+        let cap = caller(&h, &[]);
+        ingest(&h, &cap).unwrap();
+        *h.mapping.lock().unwrap() = OTHER.to_string();
+        h.kernel.cut("urn:test:mapping");
+        h.fail_at
+            .store(h.calls.load(Ordering::SeqCst) + stop, Ordering::SeqCst);
+        let err = ingest(&h, &cap).unwrap_err();
+        assert!(err.to_string().contains("stopped by the test"), "{err}");
+        h.fail_at.store(0, Ordering::SeqCst);
+        *h.mapping.lock().unwrap() = MAPPING.to_string();
+        h.kernel.cut("urn:test:mapping");
+        ingest(&h, &cap).unwrap();
+        assert_eq!(
+            stored(&h, &source_graph("notes")),
+            want,
+            "stop {stop} of {count}"
+        );
+    }
 }
 
 /// Two faces of one listing, from two states: the names and the URIs differ in how many.
@@ -1487,4 +1583,52 @@ fn listings_of_different_lengths_refuse_the_ingest() {
             && err.to_string().contains("ingest again"),
         "{err}"
     );
+}
+
+/// Both faces of a listing name one child, the URI face by a name with no last segment.
+struct NoSegment;
+
+#[async_trait]
+impl Endpoint for NoSegment {
+    async fn invoke(&self, inv: &Invocation<'_>) -> ikigai_core::Result<Representation> {
+        let body: &[u8] = if inv.request.args.contains_key("as") {
+            b"urn:test:base/\n"
+        } else {
+            b"a.txt\n"
+        };
+        Ok(Representation::new(
+            ReprType::new("text/uri-list"),
+            body.to_vec(),
+        ))
+    }
+
+    fn describe(&self) -> Description {
+        Description::new("no-segment").verb(Verb::Source)
+    }
+}
+
+/// Run D, item 4: a URI with no last segment refuses the ingest in words.
+#[test]
+fn a_listed_uri_with_no_last_segment_refuses_the_ingest() {
+    let scratch = Scratch::new("ingest-no-segment");
+    scratch.declare(
+        "notes",
+        "<> <https://ikigai-rs.dev/ns/knowledge#documentBase> <urn:test:base/> .\n",
+    );
+    let stubs = EndpointSpace::new().bind(UriTemplate::parse("urn:test:base").unwrap(), NoSegment);
+    let store = ikigai_store::DurableStore::in_memory().expect("a store");
+    let spaces: Vec<Arc<dyn Space>> = vec![
+        Arc::new(ikigai_knowledge::space()),
+        Arc::new(mount(&scratch)),
+        Arc::new(ikigai_store::space(store)),
+        Arc::new(stubs),
+    ];
+    let kernel = Kernel::new(Arc::new(Fallback::new(spaces)));
+    let err = issue(
+        &kernel,
+        Request::new(Verb::Sink, Iri::parse(source_graph("notes")).unwrap()),
+        &Capability::root(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("no last segment"), "{err}");
 }

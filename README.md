@@ -321,13 +321,16 @@ sink   urn:knowledge:graph:source:notes
 - **Only changed documents are lifted.** The record states the source's own
   `knowledge:liftedUnder`: a digest of the declared lift, the declared mapping and the
   mapping's text. A document the record settled at its current revision under the same digest
-  is not lifted: its recorded statements stand, so a no-change ingest lifts no document (it
-  asks the lift once, for the first document, so that a caller without the lift's grant is
-  denied whether or not a document changed; the answer is thrown away). The skip does NOT
+  is not lifted: its recorded statements stand, so a no-change ingest lifts no document and
+  never calls the lift, so it does not need the lift's grant (the kernel offers no way to ask
+  what a caller may do without invoking, short of `urn:cap:kernel:inspect`, which ingest
+  does not take). The skip does NOT
   notice a lift whose answers change under the same IRI (measured: 0 lift calls, and the old
   statements stay), nor a new version of this crate or of the bundled vocabulary. To make every
-  document lift again, change the declared lift or mapping (or the mapping's text), or remove
-  the source's record graph. The fingerprint is written last and the old one first, so an
+  document lift again, change the declared lift or the declared mapping, or the mapping's
+  text (each gave the right graph in `tests/lift.rs`). Do NOT remove the source's record
+  graph: every document then reads as added and nothing is deleted, so the graph keeps the
+  old statements beside the new, and a document removed meanwhile keeps its statements. The fingerprint is written last and the old one first, so an
   ingest stopped midway leaves none, and the next ingest lifts every document. A no-change
   ingest still says "left out 0 statements" though a too-long statement is still left out: that
   count is of the documents lifted in this run. A changed

@@ -1255,8 +1255,6 @@ impl Endpoint for IngestEndpoint {
         let mut now: BTreeMap<String, Current> = BTreeMap::new();
         let mut left_out = 0;
         let mut too_long = 0;
-        let mut lifted = 0;
-        let mut probe: Option<String> = None;
         for id in &ids {
             let alias = document_iri(source, id);
             // A name past the record's bound refuses the ingest, before anything is written.
@@ -1273,7 +1271,6 @@ impl Endpoint for IngestEndpoint {
                 left_out += 1;
                 continue;
             }
-            probe.get_or_insert_with(|| alias.clone());
             let bytes = inv.source(&iri(&alias)?).await?.bytes;
             let revision = format!(
                 "{}{}",
@@ -1297,7 +1294,6 @@ impl Endpoint for IngestEndpoint {
                     }
                 }
             }
-            lifted += 1;
             let triples = lift_of(inv, &alias, source, &config).await?;
             if let Some(t) = triples.iter().find(|t| {
                 matches!(t.subject, NamedOrBlankNode::BlankNode(_))
@@ -1327,16 +1323,6 @@ impl Endpoint for IngestEndpoint {
                     statements,
                 },
             );
-        }
-        // One caller, one answer: a no-change ingest needs the lift's grant as much as one that
-        // lifts, so when nothing was lifted the lift is asked once, for the first document, and
-        // only a refusal of the caller's grant counts (the answer is thrown away).
-        if lifted == 0 && config.lift.is_some() {
-            if let Some(alias) = &probe {
-                if let Err(denied @ Error::Denied(_)) = lift_of(inv, alias, source, &config).await {
-                    return Err(denied);
-                }
-            }
         }
         let (mut added, mut replaced, mut removed, mut unchanged) = (0, 0, 0, 0);
         let mut deleted: BTreeSet<String> = BTreeSet::new();
@@ -1417,8 +1403,7 @@ impl Endpoint for IngestEndpoint {
         if !recorded_modes.contains(&mode) {
             settle_insert.insert(mode);
         }
-        // Settled last, with the documents: a stop before it leaves the old fingerprint (or
-        // none), and the next ingest lifts every document again.
+        // The fingerprints the record holds besides the current one: deleted first, below.
         let stale_fingerprints: BTreeSet<String> = recorded_fingerprints
             .iter()
             .filter(|f| **f != fingerprint)
@@ -1506,7 +1491,7 @@ impl Endpoint for IngestEndpoint {
                  verb but Sink (unsupported), a Sink with non-empty content or any argument but \
                  the HTTP door's own (received, client, principal, content-type, as), an \
                  invalid source name, a missing or unreadable declaration, a caller missing \
-                 a grant below, a declaration with no knowledge:documentBase, more than \
+                 a grant below, a declaration with no knowledge:documentBase or one not ending in `/`, a directory whose two listings differ in length or name a child with no last segment, more than \
                  10000 documents, a document name longer than 512 bytes, a lift past 10000 \
                  statements or with a blank node, RDF past 8 MiB or nested past the depth \
                  bound, and a kernel with no store, lift or SPARQL engine bound. Takes \
