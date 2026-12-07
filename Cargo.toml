@@ -2,7 +2,9 @@
 name = "ikigai-knowledge"
 version = "0.1.2"
 edition = "2021"
-rust-version = "1.88"
+# 1.89: ikigai-resolve 0.8.0 (the mount a host composes a peer with, and a dev-dependency of
+# tests/peer.rs) requires it, and no release of it on core 0.5 supports 1.88.
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 description = "Grounded, cited answers over an organization's documents, as ikigai resources: source declarations, lifts, passages, drafts, entities and answers, each a resource under the caller's capability."
 authors = ["Brian Sletten <brian.sletten@gmail.com>"]
@@ -45,6 +47,16 @@ ikigai-store = "0.7.1"
 # opens no file itself (Hypothesis H). 0.7.0 is its core-0.5 release.
 # ⚠ `"0.7.0"` is `<0.8.0`.
 ikigai-fs = "0.7.0"
+# The QUIC transport and the mount that puts a peer's kernel beside a host's own, so
+# `tests/peer.rs` runs a corpus over a store in ANOTHER kernel, two kernels in one test
+# process, and pins which store a corpus means today (docs/design/corpus-over-a-peer.md).
+# DEV-dependencies only: which peer a host mounts, and how, is the host's choice. Both are
+# on core 0.5. ⚠ `"0.7.0"` is `<0.8.0` and `"0.8.0"` is `<0.9.0`.
+ikigai-quic = "0.7.0"
+ikigai-resolve = "0.8.0"
+# The Meta renderer a real host's kernel has, so the test's peer answers a contract read and
+# the mount's contract memo can hold. 0.5.7 is on core 0.5.7. ⚠ `"0.5.7"` is `<0.6.0`.
+ikigai-vocab = "0.5.7"
 # The module recipe as one test (`tests/conformance.rs`). 0.16.0 is the conformance on
 # core 0.5; every check runs by default since 0.12.0. ⚠ `"0.16.0"` is `<0.17.0`.
 ikigai-conformance = "0.16.0"
