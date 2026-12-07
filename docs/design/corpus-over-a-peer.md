@@ -4,17 +4,20 @@ Design note for ledger #4803, for a host that mounts another host's store as a p
 only:** nothing here is built. The only code that lands with it is `tests/peer.rs`, which pins
 the behavior this note reports and prints the measurements.
 
-**Versions.** Every claim about another crate cites its source at this crate's manifest
-floors: `ikigai-core` 0.5.7, `ikigai-resolve` 0.8.0, `ikigai-quic` 0.7.0, `ikigai-wire` 0.7.0
-and `ikigai-store` 0.7.2. This repository commits no `Cargo.lock`, so CI resolves the newest
+**Versions.** Cites are read at these releases: `ikigai-core` 0.5.7, `ikigai-resolve` 0.8.0,
+`ikigai-quic` 0.7.0, `ikigai-wire` 0.7.0 and `ikigai-store` 0.7.2. `ikigai-core`,
+`ikigai-resolve` and `ikigai-quic` are read at their manifest floors. `ikigai-store`'s floor is
+0.7.1 (`Cargo.toml:43`); 0.7.2 is what resolves here. `ikigai-wire` is not in the manifest: it
+is a transitive dependency of `ikigai-quic`. This repository commits no `Cargo.lock`, so CI resolves the newest
 release in each caret range (for core, the newest 0.5.x), and a line number cited here may
 have moved there. What a host does is read from `ikigai-rs/ikigai-cli` at main, commit
 `3e34075c`.
 
 ## Decisions for the owner
 
-Each question can be answered in a line. The recommendation comes first. Decisions 8 to 16
-are consequences of D that the note would otherwise decide without asking.
+Each question can be answered in a line. The recommendation comes first. Decisions 8 to 15
+are consequences of D that the note would otherwise decide without asking. Decision 16 is a
+consequence of the test's dev-dependency.
 
 1. **Which design?** Recommend **D**: a source declaration names the store its graphs are in,
    `knowledge:storeBase <urn:peer:iki:store:>`, the way `knowledge:documentBase` names where a
@@ -26,16 +29,17 @@ are consequences of D that the note would otherwise decide without asking.
    to the source that declares it, so one corpus can hold local and peer sources together.
 4. **When the peer refuses a source's enumeration with `Denied`, because the peer's grant and
    the caller's do not overlap, does the whole answer fail?** Recommend yes: a typed `Denied`
-   that names the source and the grant family and no graph. That is what the store says across
-   the hop today (section 3.1).
+   that names the source and the grant family and no graph. Today the refusal across the hop
+   names the grant family only (section 3.1); naming the source is draft 2.
 5. **When the peer is down, does the answer fail rather than answer from the local sources
    alone?** Recommend fail, typed (`Unavailable`, `Timeout`, or `GaveUp` under a retry policy)
    and uncached. An answer from the local sources alone would be partial without saying so.
    The README says nothing of partial answers (it forbids silently ranking sources away, a
    different thing), so a partial answer would need a new, stated shape; failing needs none.
-6. **Do we accept that nothing read across the hop is cached on this side for now** (each
-   repeat costs about 0.5 ms for a graph list and 1.5 ms for a depth-2 neighborhood on
-   loopback, against 13 to 50 µs cached locally)? Recommend yes. Caching across the hop needs
+6. **Do we accept that nothing read across the hop is cached on this side for now** (a repeat
+   costs about 0.35 ms for a graph list and 0.95 ms for a depth-2 neighborhood on loopback
+   while the mount holds the peer's contract, and about 0.5 ms and 1.75 ms when it does not,
+   against 14 and 19 µs cached locally; section 3.3)? Recommend yes. Caching across the hop needs
    the peer's cuts to cross the wire, which is not built (draft 3), and should not block this.
 7. **Is an override mount of `urn:iki:store:` a supported way to run a corpus over a peer?**
    Recommend: only for a host with no store of its own. It replaces the local store for EVERY
@@ -53,30 +57,49 @@ are consequences of D that the note would otherwise decide without asking.
    here, hop by hop, at one round trip per link.
 10. **Do we accept that one peer source makes EVERY answer over its corpus uncacheable here,
     the local sources' part included?** Recommend yes for now. A composite over a mounted read
-    is uncacheable (resolve `lib.rs` 677–708), so a corpus answer that was a 13 to 50 µs cache
-    hit becomes 0.5 to 1.5 ms. The alternative is a corpus per store.
+    is uncacheable (resolve `lib.rs` 677–708), so a corpus answer that was a 14 to 19 µs cache
+    hit becomes 0.35 to 0.95 ms with the contract held (0.5 to 1.75 ms when it is not). The alternative is a corpus per store.
 11. **Does the host mount the peer at a first-segment alias (`--mount urn:peer:=…`), and does
     the peer's grant to the host list per-graph tokens?** Recommend yes to both. A deeper alias
     (`urn:peer:iki:store:`) forwards the name unchanged, so the peer is asked for
     `urn:peer:iki:store:graphs`, which it does not serve; only a first-segment alias rewrites.
     A mount at `urn:peer:` surfaces everything the peer grants the host, not only its store.
     And a broad `urn:cap:store:read` grant intersects to nothing with a caller's per-graph
-    tokens (section 3.1).
+    tokens (section 3.1). The alternative is a peer grant of the broad token, which every
+    per-graph caller loses to the exact-string clamp, so it would need a store token that
+    names a prefix: a change to `ikigai-store` and `ikigai-core`, not sized here. The cost of
+    the recommendation: the peer's operator lists every graph a caller may read, and edits the
+    list when a graph is added.
 12. **Does the peer see the caller's whole capability and principal?** Recommend: mount with
     `--shed-principal` when the peer's ceiling is scoped. Today the caller's every scope string
-    and its principal cross the hop; the mount can shed the principal, not the scopes.
+    and its principal cross the hop; the mount can shed the principal, not the scopes. The
+    alternative is to leave the principal crossing, which costs the peer's audit trail an
+    identity it has no way to verify, and which is harmless only when the peer's ceiling is
+    already narrow. Shedding costs a peer that wants per-principal audit that identity.
 13. **Do we accept a host-local prefix (`urn:peer:`) in a source declaration?** Recommend yes,
     knowing it is the "location in the data" objection this note raises against B, smaller:
     one base per source rather than every graph IRI, and the grant tokens keep the graph's own
-    name. A host that remounts the peer under another prefix must edit the declaration.
-14. **Is `--prefer` allowed on the store prefix?** Recommend refused for a corpus: under
-    `--prefer`, a down peer makes the corpus silently read the LOCAL store, which contradicts
-    decision 5. Document it as unsupported; the module cannot detect it.
+    name. A host that remounts the peer under another prefix must edit the declaration. The
+    alternative is a logical name for the store (`knowledge:storeBase <urn:knowledge:store:peer>`)
+    that the host maps to a prefix, which removes the host-local prefix from the data at the
+    price of a second name to configure and a new host-side map this module would have to read
+    through the kernel.
+14. **Is `--prefer` on the store prefix supported?** Recommend: document it as unsupported,
+    with the consequence, in the README (draft 1). Under `--prefer`, a down peer makes the
+    corpus silently read the LOCAL store, which contradicts decision 5, and the mount is left
+    ungoverned, so it never answers `GaveUp`. The module cannot detect `--prefer`: it sees
+    only the names the kernel answers. The alternative is to refuse it, which needs the host
+    to tell the module how the store is bound (a kernel-level fact about the answering space,
+    in `ikigai-core`) or the module to probe the local store separately and compare. The cost
+    of documenting: a host that does it anyway gets a partial answer without being told.
 15. **The names: `knowledge:storeBase`, the suffixes `{base}graphs` and
     `{base}graph-construct`, a base that must be an absolute IRI ending in `:` or `/`; and
     does `urn:knowledge:graph:corpus:{c}` list graphs under two bases as one sorted list?**
     Recommend yes to each, the list unchanged in shape: one graph IRI per line, sorted, with no
-    base shown, since a graph's identity is its IRI (decision 8).
+    base shown, since a graph's identity is its IRI (decision 8). The alternatives: a base
+    that is any IRI (a base not ending in `:` or `/` would concatenate into a different name,
+    at the cost of a surprise), and a list that shows each graph's base (a second column, at
+    the cost of changing the list's shape for every reader and exposing a host-local prefix).
 16. **`rust-version`: raise it from 1.88 to 1.89, or keep 1.88?** Recommend keep 1.88: move
     `tests/peer.rs` into an unpublished crate of its own in this repository (`publish = false`,
     a workspace member), which carries the dev-dependency that needs 1.89 (`ikigai-resolve`
@@ -112,10 +135,10 @@ offers three mount kinds:
 - `--prefer <p>=<t>`, "like `--override`, but falls back to the LOCAL binding when the peer is
   unreachable (transient failures only; denials still propagate)".
 
-`compose_mounts` (`crates/ikigai-embedded/src/lib.rs` 5582–5700) orders them: overrides and
-prefers first, longest prefix first; then the local spaces, sealed into one (which is what a
-`--prefer` falls back to); then deeper aliases, longest first; then first-segment aliases in
-declared order. Only a FIRST-SEGMENT alias is rewritten: `alias_forwards_unchanged` (same file,
+`compose_mounts` (`crates/ikigai-embedded/src/lib.rs` 5582–5760) orders them: overrides and
+prefers first, longest prefix first; then the local spaces and every alias mount, sealed
+together (which is what a `--prefer` falls back to, 5735–5739); then deeper aliases, longest
+first; then first-segment aliases in declared order (5735–5760). Only a FIRST-SEGMENT alias is rewritten: `alias_forwards_unchanged` (same file,
 5772) is true for a prefix that still holds a colon after `urn:` (`urn:quakes:near:`), and such
 a mount forwards the name the caller used, unchanged. So an alias at `urn:peer:iki:store:`
 would send the peer `urn:peer:iki:store:graphs`, a name the peer does not serve. Reaching the
@@ -152,7 +175,7 @@ applies to the whole kernel, and is not stated anywhere in the corpus.
   resource, never through store names.** For example, the peer serves `urn:iki:graph:iri:{g}`
   as N-Quads, and this module reads whole graphs and queries them locally.
 - **D (found here). The source names its store base.** `knowledge:storeBase
-  <urn:peer:iki:store:>` in the source declaration, exactly once, as an IRI. The module issues
+  <urn:peer:iki:store:>` in the source declaration, at most once, as an IRI, with a default. The module issues
   `{base}graphs` and `{base}graph-construct` in place of the fixed names. Graph IRIs and grant
   tokens are unchanged. The host mounts the peer as a first-segment alias (`urn:peer:`). This
   is the pattern `knowledge:documentBase` already follows for documents.
@@ -245,42 +268,61 @@ neighborhoods are equal. After the repeats it asserts the cache status: the loca
 held (`is_cached`), and the answers across the hop are not. One run of `cargo test --test peer
 measure -- --nocapture`, debug build, macOS (Darwin 27.2), rustc 1.100.1:
 
-| read | local store | peer, override | peer, override, contract memo off |
+| read | local store | peer, memo held | peer, memo off |
 |---|---|---|---|
-| corpus graph list, first (one sample) | 559 µs | 1.27 ms | 1.12 ms |
-| corpus graph list, repeated (median of 25) | 13 µs (held) | 541 µs (not held) | 505 µs |
-| neighborhood, depth 2, a new answer (median of 25, `nodes=` varies) | 1.26 ms | 2.49 ms | 2.48 ms |
-| neighborhood, depth 2, repeated (median of 25) | 18 µs (held) | 1.49 ms (not held) | 1.48 ms |
-| the store's own `graphs` list, by its store name (median of 25) | 10 µs | 352 µs | alias at `urn:peer:`: 355 µs |
+| corpus graph list, first (one sample) | 570 µs | 1.27 ms | 1.07 ms |
+| corpus graph list, repeated (median of 25) | 14 µs (held) | 350 µs (not held) | 510 µs |
+| neighborhood, depth 2, a new answer (median of 25, `nodes=` varies) | 1.35 ms | 2.0 ms | 2.8 ms |
+| neighborhood, depth 2, repeated (median of 25) | 19 µs (held) | 950 µs (not held) | 1.75 ms |
+| the store's own `graphs` list, by its store name (median of 25) | 11 µs | 160 µs; alias at `urn:peer:`: 170 µs | not measured |
+| wire calls the peer answers, one repeated list | 0 | 1 | 2 |
+| wire calls the peer answers, one repeated depth-2 neighborhood | 0 | 3 | 6 |
+
+Three runs of `cargo test --test peer measure -- --nocapture`, debug build, loopback, macOS
+(Darwin 27.2), rustc 1.100.1; the table gives the typical figure, and the runs agreed within
+5 % except the first-sample row. Both peer columns are an override mount of `urn:iki:store:`
+over a peer whose kernel HAS a `Meta` renderer (`ikigai_vocab::TurtleRenderer`), as a real
+host's kernel does. They differ in the mount's contract memo:
+
+- **Memo held** (the steady state on a real host): the mount holds the peer's contract for 5 s
+  (`CONTRACT_TTL`, resolve `lib.rs` 895–934), so a read inside it is one `Issue` per store
+  name.
+- **Memo off** (`contract_ttl(ZERO)`): every read first asks the peer for its contract, one
+  `Meta` and one `Issue` per store name. This is the cost of a read more than 5 s after the
+  last one on a real host. It is also what a peer WITHOUT a Meta renderer costs on every read:
+  it refuses the contract read, and a refusal is never memoized (resolve `lib.rs` 640–662).
+- The counts are what the peer's space answered (the test counts resolutions reaching the
+  peer's store space, one per wire call), and the test asserts them: a list is 1 or 2, a
+  depth-2 neighborhood (the enumeration and two hops, three store names) is 3 or 6.
+- An earlier revision of this note measured the peer with no Meta renderer, so every peer
+  figure in it was the memo-off cost, and it called the memo-off cost unmeasured. That was
+  wrong, and the figures above replace it.
 
 How to read it:
 
 - The "first" rows are one sample each. The local host is measured first, in a process whose
   caches are cold, and each peer host after it, so the first rows are not comparable across
-  columns. An earlier run gave a local first list of 1.82 ms and a peer first list of 1.45 ms.
+  columns.
 - The repeated rows are where the cost is: a repeat here is a cache hit; across the hop it is
-  never a hit (asserted), so it is a round trip to the peer's cache.
+  never a hit (asserted), so it is one or more round trips to the peer's cache.
 - **Alias.** A corpus read never reaches an alias mount today (section 1), so the corpus rows
-  are unmeasured over an alias. The last row reads the store's list directly through each mount
-  kind: an alias costs the same as an override.
-- **Contract memo.** On a real host the mount holds a peer's contract for 5 s
-  (`CONTRACT_TTL`, resolve `lib.rs` 895–934), so reads more than 5 s apart add one `Meta` round
-  trip per store name. The test's peer has no Meta renderer, so it refuses every contract read
-  and the memo never holds one; the memo-off column therefore matches the override column and
-  does NOT measure the cost of an expired memo. That cost is unmeasured; it is at most one more
-  round trip per store name read.
-- The numbers are printed, never asserted, because a timing is not a fact about the code. A
-  depth-2 neighborhood is three store round trips (the enumeration and two hops). On a real
-  network each round trip adds the link's RTT.
+  are unmeasured over an alias. The store-list row reads the store's list directly through
+  each mount kind: an alias costs the same as an override.
+- The timings are printed, never asserted, because a timing is not a fact about the code. The
+  cache status and the wire-call counts are asserted. On a real network each round trip adds
+  the link's RTT: a depth-2 neighborhood is 3 of them with the memo held and 6 without.
 
 C would ship whole graphs per read, which costs more than all of the above for any ledger of
 real size. A, B and D cost the same as the measurement.
 
 ### 3.4 Failure
 
-Read from the source. Not exercised by the test: its peer serves until the process ends, and
-stopping it mid-test needs the draining door (`serve_draining_on`), which this spike did not
-wire. Blocked, not run.
+Read from the source, and exercised once:
+`a_caller_sees_a_typed_error_when_the_peer_is_down_and_it_is_never_cached` serves the peer
+through `ikigai_quic::serve_draining_on`, drains it, and reads the corpus. The caller sees
+`Error::Timeout("quic transport: connect 127.0.0.1:…: timed out after 5s")` after about 5 s
+(the connect bound, which a drained door that ignores handshakes runs to). A read at once
+after it is not cached and fails again.
 
 - **The transport.** `quic_error` maps a missed deadline to `Error::Timeout`, a refused
   certificate to `Error::Denied`, and anything else (a connection that cannot be made or was
@@ -289,17 +331,19 @@ wire. Blocked, not run.
   (`CONNECT_TIMEOUT`, 2430); liveness at 15 s with a keep-alive every 5 s (326–335); the
   per-call deadline equals the idle timeout, 300 s by default (310, 1462–1463); describe at
   30 s (347).
-- **On a real host.** With `connect.retry.*` set in `config.toml`, every remote mount runs
-  under one retry policy and one breaker, and a caller sees core's typed `Error::GaveUp`,
+- **On a real host.** With `connect.retry.*` set in `config.toml`, every `--mount` and
+  `--override` remote runs under one retry policy and one breaker (a `--prefer` mount is left
+  ungoverned, `crates/ikigai-embedded/src/lib.rs` 5705–5733, so it never answers `GaveUp`), and a
+  caller sees core's typed `Error::GaveUp`,
   naming the attempts and the elapsed time (`crates/ikigai-embedded/src/retry.rs` 1–12;
   core `error.rs` 380–410). Under `--prefer`, a down peer means the corpus silently reads the
   LOCAL store (cli help, above). A served host (`ikigai serve`) whose `--mount` or `--override`
   peer does not answer at start does not start, unless the mount is followed by `--pending`,
   in which case each read is `Unavailable` until the peer answers (cli `main.rs` 140–146).
-- **How long the answer is cached:** not at all. The kernel caches a failure only when the
-  endpoint states an expiry, and never caches `Denied`, `NotFound`, `Unresolved`, `Timeout` or
-  `GaveUp` (core `kernel.rs` 310–315, 3642–3690; `cache.rs` 112). The forwarding endpoint
-  states none, so the next call asks the peer again. Only the mount's own describe and
+- **How long the answer is cached:** not at all. The kernel never caches `Denied`,
+  `NotFound`, `Unresolved`, `DepthExceeded`, `OverBudget`, `Timeout` or `GaveUp`; it caches an
+  `Unavailable` only when the endpoint states an expiry (core `kernel.rs` 3642–3690;
+  `cache.rs` 112). The forwarding endpoint states none, so the next call asks the peer again. Only the mount's own describe and
   enumerate failures are remembered, for 30 s (`DESCRIBE_COOLDOWN`, resolve `lib.rs` 770–785),
   which affects the catalog, not a corpus read.
 - Today, a corpus endpoint passes these errors through unchanged, except that `Unresolved` on
@@ -324,7 +368,7 @@ keeps the graph tokens and the caller-narrowing order exactly as they are, lets 
 local and peer sources, and needs nothing from `ikigai-store` or `ikigai-core` to work.
 Authority is composed as today, then clamped on the peer, so a caller is never shown a graph it
 cannot read, and a graph it may not read is never named to either store. Its costs are
-decisions 8 to 14: the owner should accept them before choosing it.
+decisions 8 to 15: the owner should accept them before choosing it.
 
 How D works:
 
@@ -356,22 +400,40 @@ corpus always reads whichever store the host binds at `urn:iki:store:`. Add one 
 - `readable_graphs` narrows each source's `dcterms:hasPart` by the caller's
   `urn:cap:store:read:graph:<iri>` tokens exactly as today, then issues `{base}graphs` once per
   distinct base and keeps the listed graphs, grouped by base.
+- Fail whole (decisions 4 and 5): if any base's `{base}graphs` or `{base}graph-construct`
+  fails, the whole answer fails with that error, typed as the kernel typed it (`Denied`,
+  `Unavailable`, `Timeout`, `GaveUp`). The module never answers from the sources that did
+  answer, and a refusal names no graph the caller may not read.
 - `construct` issues `{base}graph-construct` once per base, with that base's graphs, and
   merges the results before the existing sort, deduplication and cut, in the entity, the
   neighborhood walk, the trail and a draft's `corpus=`. The one-more-than-the-limit probe is
   asked of each base; the cut is made after the merge. `owl:sameAs` is closed within each base.
 - `urn:knowledge:graph:corpus:{c}` keeps its shape: one graph IRI per line, sorted, no base.
-- Files: `src/graph.rs`, `src/vocabulary.ttl` (the term, with a label and comment), README
-  (the resource map's source section: the term, its default, the `owl:sameAs` limit, that a
-  peer-backed corpus is never cached on this host, and that `--prefer` on a store prefix is
-  unsupported), `ACCESSIBILITY.md` (the new refusal message).
-- Tests: in `tests/peer.rs`, a corpus holding one local source and one peer source behind a
-  first-segment alias mount (`MountedRemote::new(r, "urn:peer:", …)`, base
-  `urn:peer:iki:store:`), read by a narrow caller, each permitted read paired with a refusal of
-  an ungranted graph that names no graph; an unchanged corpus with no base reads exactly as
-  before; a declaration naming the base twice, or as a literal, is refused naming its file.
-- Version: a minor bump of the crate (a new term); the vocabulary's own version bumps with it,
-  and its namespace document is deployed by hand as for every vocabulary change.
+- Files: `src/graph.rs`; `src/vocabulary.ttl` (the term, with a label and comment, and
+  `owl:versionInfo` from `"0.1.2"` to `"0.1.3"`, in the namespace
+  `https://ikigai-rs.dev/ns/knowledge`); `Cargo.toml` and `Cargo.lock` if any (`0.1.3`);
+  `ACCESSIBILITY.md` (the new refusal message); README, in the "source declaration" row of the
+  resource map (README line 473) and its section, documenting: the term and its default
+  (decision 2); that `owl:sameAs` is closed within one base, not across (decision 9); that a
+  corpus holding a peer source is never cached on this host, the local sources' part included
+  (decision 10); that one grant token opens the graph of that IRI in every store the host
+  reaches (decision 8); that the peer's grant must list the per-graph tokens and the host
+  must mount the peer at a first-segment alias (decision 11); that the principal can be shed
+  (decision 12); and that `--prefer` on a store prefix is unsupported, with the consequence
+  (decision 14: a down peer reads the local store silently).
+- Tests, in `tests/peer.rs` unless it has moved (decision 16):
+  `a_source_naming_a_peer_base_reads_the_peers_graphs`: a corpus holding one local source and
+  one peer source behind a first-segment alias mount (`MountedRemote::new(r, "urn:peer:", …)`,
+  base `urn:peer:iki:store:`), read by a narrow caller;
+  `a_peer_source_never_names_a_graph_the_caller_may_not_read`: a refusal of an ungranted
+  graph that names no graph, paired with the permitted read;
+  `a_corpus_with_no_base_reads_as_before`: unchanged behavior;
+  `a_declaration_naming_the_base_twice_or_as_a_literal_is_refused_naming_its_file`;
+  `a_failing_peer_source_fails_the_whole_answer`: the fail-whole rule of decisions 4 and 5.
+- Version: `0.1.3`. An additive term under 0.x is a patch, as 0.1.2 followed 0.1.1. The
+  vocabulary's own version moves with it (`owl:versionInfo "0.1.3"`); its namespace document
+  is deployed by hand, by the owner, as for every vocabulary change, so the PR says so and
+  does not publish it.
 - `## Upgrade from older versions`: an existing declaration keeps its meaning (no base means
   `urn:iki:store:`), and nothing persisted changes.
 
@@ -380,25 +442,35 @@ read names the source whose store failed.**
 
 When `{base}graphs` or `{base}graph-construct` returns `Unavailable`, `Timeout`, `GaveUp` or
 `Denied`, return the same variant with a message that names the source and the base, and no
-graph. Such an answer is never cached (the kernel caches none of these variants). Files:
-`src/graph.rs`, README (a sentence on failure), `ACCESSIBILITY.md` (the new messages). Tests:
-a peer served by `ikigai_quic::serve_draining_on`, drained mid-test, read through an alias
-mount: the caller gets `Unavailable` or `Timeout` naming the source, and an immediate re-read
-asks again (`!kernel.is_cached`). Version: a patch bump. `## Upgrade from older versions`: the
-variants are unchanged; only messages change, and nothing persisted changes.
+graph. The kernel caches none of `Denied`, `Timeout` and `GaveUp`. It caches an `Unavailable`
+only when an endpoint states an expiry (core `kernel.rs` 3668–3679); the forwarding endpoint
+states none, so this answer is uncached because none is stated, not because the kernel
+refuses to. Files: `src/graph.rs`, README (a sentence on failure), `ACCESSIBILITY.md` (the new
+messages). Test: `a_down_peer_names_its_source_and_is_asked_again`: a peer served by
+`ikigai_quic::serve_draining_on` (as the test already added here does), drained mid-test, read
+through an alias mount: the caller gets `Unavailable` or `Timeout` naming the source, and an
+immediate re-read asks again (`!kernel.is_cached`). Version: `0.1.4` after draft 1's `0.1.3`
+(a patch). `## Upgrade from older versions`: the variants are unchanged; only messages
+change, and nothing persisted changes.
 
-**Draft 3. `ikigai-rs/ikigai-engine` (the crate `ikigai-resolve`, with `ikigai-wire` and
-`ikigai-quic`), branch from `main`, optional and later: a peer's cuts cross the hop.**
+**Draft 3. `ikigai-rs/ikigai-cli` (the crates `ikigai-wire` and `ikigai-quic`) and
+`ikigai-rs/ikigai-engine` (the crate `ikigai-resolve`), optional and later: a design note on a
+peer's cuts crossing the hop.**
+
+*Deliverable:* one file, a design note in the repository that holds the crate it changes
+first (it changes none now), answering: what the wire call that subscribes to a peer's cut
+listeners (`Kernel::listen`) looks like, in `ikigai-wire`'s `Call` and `Reply`; what the
+mounting side holds and cuts (`as_held_here` and the mount's `Uncached`); what happens on a
+lost stream (everything held from that peer is dropped); what it costs on the wire per held
+thread; and how to measure it against `measure_a_corpus_over_a_local_store_and_over_a_peer`
+in `ikigai-rs/ikigai-knowledge`'s `tests/peer.rs`. It changes no code, no version and
+nothing persisted, so it has no tests, no version line and no upgrade section: the note is
+the whole item, and any implementation is a later item sized by it.
 
 Today a mount rewrites every forwarded reply to `Expiry::Always` (`as_held_here`,
-`ikigai-resolve` `lib.rs`), including a time-bounded expiry, because a mounting kernel cannot
-learn of a cut on its peer (the rule recorded as ledger #92). Carrying thread names would not
-change that. The shape that doc records: a wire call through which the mounting side
-subscribes to the peer's cut listeners (`Kernel::listen`) for the threads its copies hang on,
-and cuts its own copies when the peer reports a cut; on a lost stream, everything held from
-that peer is dropped. Size a design note first, not code. Until then, the store's
-`urn:iki:store:graph-written:{graph}` Sink is what exists: a writer can cut readers of a graph
-in a kernel it can reach. Measure any result against `tests/peer.rs`'s
-`measure_a_corpus_over_a_local_store_and_over_a_peer` in `ikigai-knowledge`.
+`ikigai-resolve` `lib.rs` 677–708), including a time-bounded expiry, because a mounting kernel
+cannot learn of a cut on its peer (the rule recorded as ledger #92). Carrying thread names
+would not change that. Until then, the store's `urn:iki:store:graph-written:{graph}` Sink is
+what exists: a writer can cut readers of a graph in a kernel it can reach.
 
 No change to `ikigai-store` or `ikigai-core` is needed for D.

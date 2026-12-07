@@ -10,19 +10,26 @@
 //!   host, so even a root caller here reads only the graphs the peer granted.
 //! - freshness: a write on the peer is read at once, because the host caches nothing a
 //!   mount answered; a write on the local store cuts the cached answer by its thread.
-//! - cost: a graph list and a neighborhood over a local store and over the peer, printed
-//!   (`cargo test --test peer -- --nocapture`), never asserted, since a timing is not a fact
-//!   about the code.
+//! - cost: a graph list and a neighborhood over a local store and over the peer, with the
+//!   mount's contract memo held and off, printed (`cargo test --test peer -- --nocapture`),
+//!   never asserted, since a timing is not a fact about the code. The wire calls the peer
+//!   answers per read ARE asserted.
+//! - failure: with the peer's door drained, a caller sees a typed `Timeout` or `Unavailable`
+//!   and nothing of it is cached.
 
 mod common;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::*;
-use ikigai_core::{Capability, Error, Fallback, Kernel, Request, Space, Verb};
+use ikigai_core::{Capability, Error, Fallback, Kernel, Request, Resolution, Scope, Space, Verb};
 use ikigai_knowledge::{corpus_scope, source_scope, GRAPH_PREFIX, NEIGHBORHOOD_PREFIX};
-use ikigai_quic::{bind, connect_with, generate, serve_bounded_on, Identity, Minter, Session};
+use ikigai_quic::{
+    bind, connect_with, generate, serve_draining_on, Admission, Drain, Identity, Minter, Served,
+    Session,
+};
 use ikigai_resolve::MountedRemote;
 use ikigai_store::cap_read_graph;
 
@@ -43,10 +50,44 @@ fn now() -> Instant {
     Instant::now()
 }
 
+/// Counts the resolutions that reach the peer's store: one per wire call the peer answers,
+/// whether a read (`Issue`) or a contract read (`Meta`), as the peer's space sees them.
+struct Counting(Arc<dyn Space>, Arc<AtomicUsize>);
+
+impl Space for Counting {
+    fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.resolve(request, scope)
+    }
+    fn entries(&self) -> Option<Vec<ikigai_core::SpaceEntry>> {
+        self.0.entries()
+    }
+}
+
+/// A peer host: the client the host mounts, the count of resolutions the peer's space has
+/// answered, the drain that stops it, and the thread serving it.
+struct Peer {
+    client: Arc<ikigai_quic::QuicResolver>,
+    resolutions: Arc<AtomicUsize>,
+    drain: Drain,
+    served: std::thread::JoinHandle<std::io::Result<Served>>,
+}
+
 /// Serve `store` from a kernel of its own over QUIC on localhost, minting every connection
 /// the session `grant`, and connect one client: the peer host and the host's mount of it.
-fn peer(store: ikigai_store::DurableStore, grant: Capability) -> Arc<ikigai_quic::QuicResolver> {
-    let kernel = Kernel::new(Arc::new(ikigai_store::space(store)));
+/// The peer HAS a `Meta` renderer, as a real host's kernel does, so it answers a contract
+/// read; without one it refuses every such read, a refusal is never memoized, and the mount
+/// asks again on every resolution.
+fn peer_host(store: ikigai_store::DurableStore, grant: Capability) -> Peer {
+    let resolutions = Arc::new(AtomicUsize::new(0));
+    let space = Counting(
+        Arc::new(ikigai_store::space(store)),
+        Arc::clone(&resolutions),
+    );
+    let kernel = Arc::new(Kernel::with_meta_renderer(
+        Arc::new(space),
+        Arc::new(ikigai_vocab::TurtleRenderer),
+    ));
     let server_id = generate();
     let client_id = generate();
     let socket = bind("127.0.0.1:0".parse().expect("an address")).expect("a UDP socket");
@@ -60,19 +101,23 @@ fn peer(store: ikigai_store::DurableStore, grant: Capability) -> Arc<ikigai_quic
             principal: None,
         })
     });
-    std::thread::spawn(move || {
+    let drain = Drain::new();
+    let door = drain.clone();
+    let served = std::thread::spawn(move || {
         let identity = Identity { cert_pem, key_pem };
-        let _ = serve_bounded_on(
+        let pinned = [client_cert];
+        serve_draining_on(
             kernel,
             socket,
             &identity,
-            &[client_cert],
+            Admission::Pinned(&pinned),
             minter,
             Duration::from_secs(300),
             None,
-        );
+            &door,
+        )
     });
-    Arc::new(
+    let client = Arc::new(
         connect_with(
             addr,
             &client_id,
@@ -80,7 +125,17 @@ fn peer(store: ikigai_store::DurableStore, grant: Capability) -> Arc<ikigai_quic
             Duration::from_secs(300),
         )
         .expect("the host connects to its peer"),
-    )
+    );
+    Peer {
+        client,
+        resolutions,
+        drain,
+        served,
+    }
+}
+
+fn peer(store: ikigai_store::DurableStore, grant: Capability) -> Arc<ikigai_quic::QuicResolver> {
+    peer_host(store, grant).client
 }
 
 /// How the host mounts its peer.
@@ -89,8 +144,9 @@ enum Mount {
     /// An override of `urn:iki:store:`, composed FIRST, as a host composes an override.
     Override,
     /// The same override with the mount's contract memo off (`contract_ttl(ZERO)`): every
-    /// read pays the `Meta` round trip that a read more than `CONTRACT_TTL` (5 s) after the
-    /// last one pays on a real host.
+    /// read pays one `Meta` round trip before its `Issue`, the cost of a read more than
+    /// `CONTRACT_TTL` (5 s) after the last one on a real host. With the memo on (`Override`)
+    /// and a peer that answers a contract read, a read inside the 5 s pays the `Issue` alone.
     OverrideMemoOff,
     /// A first-segment alias at `urn:peer:`, composed LAST, as a host composes an alias.
     Alias,
@@ -314,7 +370,15 @@ fn a_write_on_the_local_store_cuts_what_the_host_cached() {
 /// `nodes=` (so each is a NEW answer for the endpoint); and the median of `runs` repeats of
 /// one. After the repeats it ASSERTS whether the host holds the answer: `cached` for a local
 /// store, never across the hop.
-fn measure(label: &str, kernel: &Kernel, cap: &Capability, runs: usize, cached: bool) {
+fn measure(
+    label: &str,
+    kernel: &Kernel,
+    cap: &Capability,
+    runs: usize,
+    cached: bool,
+    peer: Option<(&AtomicUsize, usize, usize)>,
+) {
+    let seen = || peer.map_or(0, |(p, _, _)| p.load(Ordering::SeqCst));
     let median = |mut d: Vec<Duration>| {
         d.sort();
         d[d.len() / 2]
@@ -332,6 +396,9 @@ fn measure(label: &str, kernel: &Kernel, cap: &Capability, runs: usize, cached: 
             .collect(),
     );
     assert_eq!(kernel.is_cached(&graphs_request(), cap), cached, "{label}");
+    let before = seen();
+    graphs(kernel, cap).unwrap();
+    let list_calls = seen() - before;
     let new_hood = median(
         (0..runs)
             .map(|i| {
@@ -356,9 +423,19 @@ fn measure(label: &str, kernel: &Kernel, cap: &Capability, runs: usize, cached: 
         cached,
         "{label}"
     );
+    let before = seen();
+    neighborhood(kernel, "100", cap).unwrap();
+    let hood_calls = seen() - before;
+    // The wire calls the peer answered, asserted: they are a fact about the code. A read
+    // under a held memo is one `Issue` per store name; with the memo off, a `Meta` and an
+    // `Issue`.
+    if let Some((_, list, hood)) = peer {
+        assert_eq!((list_calls, hood_calls), (list, hood), "{label}");
+    }
     eprintln!(
         "measure {label}: graph list first {first_list:?} (one sample), repeated {warm_list:?}; \
-         neighborhood depth 2 new {new_hood:?}, repeated {warm_hood:?} (median of {runs})"
+         neighborhood depth 2 new {new_hood:?}, repeated {warm_hood:?} (median of {runs}); \
+         peer resolutions for one repeated list {list_calls}, one repeated neighborhood {hood_calls}"
     );
 }
 
@@ -388,35 +465,39 @@ fn measure_a_corpus_over_a_local_store_and_over_a_peer() {
     let s = setup("measure");
     let cap = grants(&s, &[DEFAULT, ACME]);
     let local = kernel_with_store(&s, seeded_store());
-    measure("local", &local, &cap, runs, true);
-    let remote = host(
-        &s,
-        None,
-        peer(seeded_store(), Capability::root()),
-        Mount::Override,
+    measure("local", &local, &cap, runs, true, None);
+    let held = peer_host(seeded_store(), Capability::root());
+    let remote = host(&s, None, held.client.clone(), Mount::Override);
+    measure(
+        "peer, override, contract memo held",
+        &remote,
+        &cap,
+        runs,
+        false,
+        Some((&held.resolutions, 1, 3)),
     );
-    measure("peer, override", &remote, &cap, runs, false);
-    let cold = host(
-        &s,
-        None,
-        peer(seeded_store(), Capability::root()),
-        Mount::OverrideMemoOff,
-    );
+    let off = peer_host(seeded_store(), Capability::root());
+    let cold = host(&s, None, off.client.clone(), Mount::OverrideMemoOff);
     measure(
         "peer, override, contract memo off",
         &cold,
         &cap,
         runs,
         false,
+        Some((&off.resolutions, 2, 6)),
     );
     // Both answered the same thing.
     assert_eq!(
         neighborhood(&local, "100", &cap).unwrap(),
         neighborhood(&remote, "100", &cap).unwrap()
     );
+    assert_eq!(
+        neighborhood(&local, "100", &cap).unwrap(),
+        neighborhood(&cold, "100", &cap).unwrap()
+    );
     // The store's list itself, local and through each mount kind.
     measure_store_list("local store", &local, "urn:iki:store:graphs", runs);
-    measure_store_list("override", &remote, "urn:iki:store:graphs", runs);
+    measure_store_list("override, memo held", &remote, "urn:iki:store:graphs", runs);
     let aliased = host(
         &s,
         None,
@@ -424,4 +505,38 @@ fn measure_a_corpus_over_a_local_store_and_over_a_peer() {
         Mount::Alias,
     );
     measure_store_list("alias", &aliased, "urn:peer:iki:store:graphs", runs);
+}
+
+// ------------------------------------------------------------------ failure
+
+#[test]
+fn a_caller_sees_a_typed_error_when_the_peer_is_down_and_it_is_never_cached() {
+    let s = setup("peer-down");
+    let up = peer_host(seeded_store(), Capability::root());
+    let kernel = host(&s, None, up.client.clone(), Mount::Override);
+    let cap = Capability::root();
+    assert_eq!(
+        graphs(&kernel, &cap).unwrap(),
+        format!("{ACME}\n{DEFAULT}\n")
+    );
+    // Stop the peer's door through its drain, as a host stops one, and wait for it to return.
+    up.drain.trigger(Duration::from_millis(500));
+    let served = up
+        .served
+        .join()
+        .expect("the door's thread")
+        .expect("a drain");
+    assert!(matches!(served, Served::Drained { .. }), "drained");
+    let start = now();
+    let down = graphs(&kernel, &cap).unwrap_err();
+    let waited = start.elapsed();
+    eprintln!("peer down: {down:?} after {waited:?}");
+    // A typed transport error, never a stale list and never a `Denied`.
+    assert!(
+        matches!(down, Error::Unavailable(_) | Error::Timeout(_)),
+        "{down:?}"
+    );
+    // Nothing of it is held: the next read asks the peer again, and fails again.
+    assert!(!kernel.is_cached(&graphs_request(), &cap));
+    assert!(graphs(&kernel, &cap).is_err());
 }
