@@ -322,21 +322,19 @@ sink   urn:knowledge:graph:source:notes
   `knowledge:liftedUnder`: a digest of the declared lift, the declared mapping and the
   mapping's text. A document the record settled at its current revision under the same digest
   is not lifted: its recorded statements stand, so a no-change ingest lifts no document and
-  never calls the lift, so it does not need the lift's grant (the kernel offers no way to ask
-  what a caller may do without invoking, short of `urn:cap:kernel:inspect`, which ingest
-  does not take). The skip does NOT
-  notice a lift whose answers change under the same IRI (measured: 0 lift calls, and the old
-  statements stay), nor a new version of this crate or of the bundled vocabulary. To make every
-  document lift again, change the declared lift or the declared mapping, or the mapping's
-  text (each gave the right graph in `tests/lift.rs`). Do NOT remove the source's record
-  graph: every document then reads as added and nothing is deleted, so the graph keeps the
-  old statements beside the new, and a document removed meanwhile keeps its statements. The fingerprint is written last and the old one first, so an
-  ingest stopped midway leaves none, and the next ingest lifts every document. A no-change
-  ingest still says "left out 0 statements" though a too-long statement is still left out: that
-  count is of the documents lifted in this run. A changed
-  mapping, mapping IRI or lift IRI lifts every document again; `include` and `mode` do not
-  change what a document lifts. A statement left out for its length is counted only when the
-  document is lifted.
+  never calls the lift, so nothing checks the lift's grant. The skip does NOT notice a lift
+  whose answers change under the same IRI (measured: 0 lift calls, and the old statements
+  stay), nor a new version of this crate or of the bundled vocabulary. To make every document
+  lift again, change the declared lift or the declared mapping, or the mapping's text (each
+  gave the right graph in `tests/lift.rs`, the second lift answering differently from the
+  first). Do NOT remove the source's record graph: every document then reads as added and
+  nothing is deleted, so the graph keeps the old statements beside the new, and a document
+  removed meanwhile keeps its statements. The fingerprint is written last and the old one
+  first, so an ingest stopped midway leaves none, and the next ingest lifts every document.
+  The answer's fifth line counts the statements left out of the documents lifted in this run,
+  and says so: a no-change ingest lifts none, so it reads 0 though a too-long statement is
+  still left out. A changed mapping, mapping IRI or lift IRI lifts every document again;
+  `include` and `mode` do not change what a document lifts.
 - **Passages over a lifted document.** When the source declares a lift or a mapping and the
   lift gives blocks with character ranges (a subject with one `oa:start` and one `oa:end`,
   start inclusive, end exclusive, within the text), the chunk list answers those blocks, in
@@ -356,7 +354,7 @@ sink   urn:knowledge:graph:source:notes
   added 0, replaced 1, removed 0, unchanged 2
   statements inserted 2, deleted 2
   left out 0: a document whose name holds a comma cannot be lifted
-  left out 0 statements: each, as the record writes it, is longer than the 524288 bytes this crate puts in one update
+  left out 0 statements among the documents lifted in this run: each, as the record writes it, is longer than the 524288 bytes this crate puts in one update
   ```
 
   The last two lines are on every answer. The fifth counts a statement whose record line (the
@@ -391,8 +389,8 @@ sink   urn:knowledge:graph:source:notes
   record about k times. Measured: 21 MiB of record read in 2.08 s (11 queries), 42 MiB in
   5.42 s (16 queries). The number of documents alone does not do this: 2,500 small documents
   read in 0.30 s and 5,000 in 0.59 s, 6 queries at either count. A statement's key is its
-  subject and the SHA-256 of its whole literal, so two literals that share their opening characters still
-  have two keys. So 5,000 documents of five statements ingest, and so do their removals
+  subject and the SHA-256 of its whole literal, so two literals that share their opening
+  characters still have two keys. So 5,000 documents of five statements ingest, and so do their removals
   (`tests/ingest_scale.rs`). The order lets the next ingest repair a run stopped at any
   update: the record first names each changed document's old and new statements as pending,
   then the documents' graph is written, then the record settles each document at its revision

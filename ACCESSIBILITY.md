@@ -168,7 +168,7 @@ words, the tests pin those lines exactly, and this file says what has not been t
   `added {n}, replaced {n}, removed {n}, unchanged {n}`, then
   `statements inserted {n}, deleted {n}`, then
   `left out {n}: a document whose name holds a comma cannot be lifted`, then
-  `left out {n} statement(s): each, as the record writes it, is longer than the 524288 bytes this crate puts in one update`
+  `left out {n} statement(s) among the documents lifted in this run: each, as the record writes it, is longer than the 524288 bytes this crate puts in one update`
   (`statement` for one). A second ingest with nothing changed answers the same five lines with
   every count but `unchanged` at 0.
 - **Their refusals**: a document that is not a source's (`InvalidArgument` naming `d`); a
@@ -343,7 +343,9 @@ and before any conformance claim.
 | 2026-12-06 | The fifth line's sentence says what is measured (the record line), and says "statement" for one (ledger #4800, review 3) | `tests/lift.rs` and `tests/ingest_scale.rs` pin the words |
 | 2026-12-07 | Ingest's refusals of an undeclared argument and of a document name longer than 512 bytes, and its self-description naming all five answer lines and its refusals (ledger #4800, review 5) | `tests/lift.rs`: `a_sink_with_an_undeclared_argument_is_refused_and_writes_nothing`; `tests/ingest_scale.rs`: `a_document_name_past_the_records_bound_refuses_the_ingest_in_words` |
 | 2026-12-06 | A document's lift and structure, ingest's three lines and their refusals (ledger #4800) | `tests/lift.rs` and the conformance walk over eighteen endpoints |
-| 2026-12-07 | Ingest's two listing refusals ("the listing of <…> changed while it was read: N names and M URIs; ingest again", and a name with no last segment), and a lift denied on a no-change ingest (ledger #4800, review 7) | `tests/lift.rs`: `listings_of_different_lengths_refuse_the_ingest`, `a_caller_without_the_lifts_grant_is_denied_whether_or_not_a_document_changed` |
+| 2026-12-07 | Ingest's self-description naming both listing refusals, a `documentBase` not ending in `/` and what the fifth line counts; the refusal of a URI with no last segment (ledger #4800, review 9 run E) | Pass: `tests/lift.rs`: `the_ingest_self_description_names_its_listing_refusals_and_what_it_counts`, `a_listed_uri_with_no_last_segment_refuses_the_ingest` |
+| 2026-12-07 | The fifth line's words "among the documents lifted in this run" (ledger #4800, review 9 run C) | Pass: `tests/lift.rs` pins the exact lines; `tests/ingest_scale.rs`: `a_record_of_long_statements_is_read_in_pages_and_one_too_long_is_left_out` pins 0 on a no-change ingest |
+| 2026-12-07 | Ingest's two listing refusals ("the listing of <…> changed while it was read: N names and M URIs; ingest again", and a name with no last segment), and a lift denied on a no-change ingest (ledger #4800, review 7) | `tests/lift.rs`: `listings_of_different_lengths_refuse_the_ingest`, `a_no_change_ingest_does_not_call_the_lift` |
 
 ## References
 

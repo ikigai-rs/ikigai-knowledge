@@ -435,12 +435,19 @@ fn a_record_of_long_statements_is_read_in_pages_and_one_too_long_is_left_out() {
         "{first}"
     );
     assert!(
-        first.contains("left out 1 statement: each, as the record writes it, is longer than the 524288 bytes this crate puts in one update"),
+        first.contains("left out 1 statement among the documents lifted in this run: each, as the record writes it, is longer than the 524288 bytes this crate puts in one update"),
         "{first}"
     );
     let again = ingest(&h).expect("the record is read back");
     assert!(
         again.contains("unchanged 46") && again.contains("inserted 0, deleted 0"),
+        "{again}"
+    );
+    // Nothing was lifted, so the fifth line counts nothing, and says what it counts.
+    assert!(
+        again.contains(
+            "left out 0 statements among the documents lifted in this run: each, as the record"
+        ),
         "{again}"
     );
 }
@@ -532,7 +539,7 @@ fn a_statement_of_quotes_is_kept_or_left_out_by_its_record_line() {
     let first = ingest(&h).expect("ingest");
     assert!(
         first.contains("statements inserted 1, deleted 0")
-            && first.contains("left out 1 statement:"),
+            && first.contains("left out 1 statement among the documents lifted in this run:"),
         "{first}"
     );
     assert_eq!(

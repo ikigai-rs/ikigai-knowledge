@@ -1461,7 +1461,7 @@ impl Endpoint for IngestEndpoint {
              added {added}, replaced {replaced}, removed {removed}, unchanged {unchanged}\n\
              statements inserted {}, deleted {}\n\
              left out {left_out}: a document whose name holds a comma cannot be lifted\n\
-             left out {too_long} {statement_noun}: each, as the record writes it, is longer than \
+             left out {too_long} {statement_noun} among the documents lifted in this run: each, as the record writes it, is longer than \
              the {RECORD_LINE_BYTES} bytes this crate puts in one update\n",
             config.mode_name(),
             inserted.len(),
@@ -1486,8 +1486,8 @@ impl Endpoint for IngestEndpoint {
                  whatever writes. Answers what it did as counts, text/plain, in five lines: \
                  the documents, graph and mode; added, replaced, removed and unchanged \
                  documents; statements inserted and deleted; documents left out because their \
-                 name holds a comma; and statements left out because their record line is \
-                 longer than one update (512 KiB). Refused, before anything is written: any \
+                 name holds a comma; and statements left out of the documents lifted in this run because their record \
+                 line is longer than one update (512 KiB). Refused, before anything is written: any \
                  verb but Sink (unsupported), a Sink with non-empty content or any argument but \
                  the HTTP door's own (received, client, principal, content-type, as), an \
                  invalid source name, a missing or unreadable declaration, a caller missing \

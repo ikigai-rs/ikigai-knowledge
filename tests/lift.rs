@@ -45,7 +45,7 @@ CONSTRUCT {
 }";
 
 /// The stub lift: one block per non-blank line of `src=`, and one shared statement.
-struct StubLift(Arc<AtomicUsize>, bool);
+struct StubLift(Arc<AtomicUsize>, bool, &'static str);
 
 #[async_trait]
 impl Endpoint for StubLift {
@@ -66,8 +66,9 @@ impl Endpoint for StubLift {
             let length = body.chars().count();
             if !body.trim().is_empty() {
                 out.push_str(&format!(
-                    "<{src}#line-{n}> <urn:test:line> \"{body}\" ; \
+                    "<{src}#line-{n}> <urn:test:line> \"{}{body}\" ; \
                      <http://www.w3.org/ns/oa#start> {at} ; <http://www.w3.org/ns/oa#end> {} .\n",
+                    self.2,
                     at + length
                 ));
             }
@@ -189,7 +190,7 @@ fn host_opts(tag: &str, mapping: &str, cacheable: bool) -> Host {
     let stubs = EndpointSpace::new()
         .bind(
             UriTemplate::parse("urn:test:lift").unwrap(),
-            StubLift(lifts.clone(), cacheable),
+            StubLift(lifts.clone(), cacheable, ""),
         )
         .bind(
             UriTemplate::parse("urn:test:mapping").unwrap(),
@@ -197,7 +198,7 @@ fn host_opts(tag: &str, mapping: &str, cacheable: bool) -> Host {
         )
         .bind(
             UriTemplate::parse("urn:test:lift2").unwrap(),
-            StubLift(lifts.clone(), cacheable),
+            StubLift(lifts.clone(), cacheable, "second: "),
         )
         .bind(
             UriTemplate::parse("urn:test:mapping2").unwrap(),
@@ -447,7 +448,7 @@ fn ingest_lifts_each_included_document_and_a_second_ingest_does_nothing() {
          added 3, replaced 0, removed 0, unchanged 0\n\
          statements inserted 13, deleted 0\n\
          left out 0: a document whose name holds a comma cannot be lifted\n\
-         left out 0 statements: each, as the record writes it, is longer than the 524288 bytes this crate puts in one update\n",
+         left out 0 statements among the documents lifted in this run: each, as the record writes it, is longer than the 524288 bytes this crate puts in one update\n",
         "{first}"
     );
     let graph = stored(&h, &source_graph("notes"));
@@ -465,7 +466,7 @@ fn ingest_lifts_each_included_document_and_a_second_ingest_does_nothing() {
          added 0, replaced 0, removed 0, unchanged 3\n\
          statements inserted 0, deleted 0\n\
          left out 0: a document whose name holds a comma cannot be lifted\n\
-         left out 0 statements: each, as the record writes it, is longer than the 524288 bytes this crate puts in one update\n"
+         left out 0 statements among the documents lifted in this run: each, as the record writes it, is longer than the 524288 bytes this crate puts in one update\n"
     );
     assert_eq!(stored(&h, &source_graph("notes")), graph, "nothing changed");
     // Nothing changed, so every lift was served from the cache.
@@ -769,7 +770,7 @@ fn a_document_name_with_a_comma_is_left_out_and_reads_no_second_resource() {
     let stubs = EndpointSpace::new()
         .bind(
             UriTemplate::parse("urn:test:lift").unwrap(),
-            StubLift(Arc::new(AtomicUsize::new(0)), true),
+            StubLift(Arc::new(AtomicUsize::new(0)), true, ""),
         )
         .bind(
             UriTemplate::parse("urn:test:mapping").unwrap(),
@@ -1419,7 +1420,8 @@ fn a_no_change_ingest_does_not_call_the_lift() {
 }
 
 /// Run D, item 1: the ways the README gives to lift every document again leave the graph what a
-/// clean ingest under the new lift states: a changed mapping text, and another declared lift.
+/// clean ingest under the new lift states: a changed mapping text, and another declared lift
+/// that answers differently from the first.
 /// (Removing the record graph is NOT one: it reads every document as added, deletes nothing.)
 #[test]
 fn the_ways_the_readme_gives_to_lift_again_leave_the_graph_right() {
@@ -1440,25 +1442,23 @@ CONSTRUCT { ?b <urn:test:other> ?line . } WHERE { ?b <urn:test:line> ?line . }";
     h.kernel.cut("urn:test:mapping");
     ingest(&h, &cap).unwrap();
     assert_eq!(stored(&h, &graph), clean, "after a changed mapping text");
-    // Another declared lift (the stub answers alike, so the graph is the same size).
+    // Another declared lift, which answers differently (its lines carry a prefix), compared
+    // with what a fresh ingest under that lift states.
+    let lift2 = DECLARATION.replace("urn:test:lift>", "urn:test:lift2>");
+    let want = {
+        let h2 = host_uncached("ingest-ways-lift-clean");
+        h2.scratch.declare("notes", &lift2);
+        ingest(&h2, &caller(&h2, &[])).unwrap();
+        stored(&h2, &graph)
+    };
     let h = host_uncached("ingest-ways-lift");
     let cap = caller(&h, &[]);
     ingest(&h, &cap).unwrap();
-    h.scratch.declare(
-        "notes",
-        &DECLARATION.replace("urn:test:lift>", "urn:test:lift2>"),
-    );
+    assert_ne!(stored(&h, &graph), want, "the two lifts answer alike");
+    h.scratch.declare("notes", &lift2);
     h.kernel.cut("urn:knowledge:file:path:source/notes.ttl");
     ingest(&h, &cap).unwrap();
-    assert_eq!(stored(&h, &graph).len(), {
-        let h2 = host_uncached("ingest-ways-lift-clean");
-        h2.scratch.declare(
-            "notes",
-            &DECLARATION.replace("urn:test:lift>", "urn:test:lift2>"),
-        );
-        ingest(&h2, &caller(&h2, &[])).unwrap();
-        stored(&h2, &graph).len()
-    });
+    assert_eq!(stored(&h, &graph), want, "after another declared lift");
 }
 
 /// Run D, item 3: three documents of three 100,000-character lines; the mapping changes; the
@@ -1631,4 +1631,55 @@ fn a_listed_uri_with_no_last_segment_refuses_the_ingest() {
     )
     .unwrap_err();
     assert!(err.to_string().contains("no last segment"), "{err}");
+}
+
+/// Run E, item 3: the self-description names both listing refusals, a `documentBase` that does
+/// not end in `/`, and what the fifth line counts.
+#[test]
+fn the_ingest_self_description_names_its_listing_refusals_and_what_it_counts() {
+    let target = Iri::parse("urn:knowledge:graph:source:notes").expect("an IRI");
+    let request = Request::new(Verb::Sink, target);
+    let Resolution::Hit(hit) = ikigai_knowledge::space().resolve(&request, &Scope::default())
+    else {
+        panic!("the ingest endpoint is bound");
+    };
+    let catalog = format!("{:?}", hit.endpoint.describe());
+    for words in [
+        "not ending in `/`",
+        "two listings differ in length",
+        "no last segment",
+        "left out of the documents lifted in this run",
+    ] {
+        assert!(catalog.contains(words), "the catalog lacks {words}");
+    }
+}
+
+/// Run E, item 1: what is true today, measured with a caller that lacks the lift's grant. Held
+/// for the owner: a removal-only ingest runs, because nothing is lifted.
+#[test]
+fn removals_run_for_a_caller_without_the_lifts_grant_because_nothing_is_lifted() {
+    let h = host_uncached("ingest-grant-removals");
+    let without = caller(&h, &[LIFT_SCOPE]);
+    ingest(&h, &caller(&h, &[])).unwrap();
+    std::fs::remove_file(h.scratch.knowledge().join("notes/sub/c.txt")).unwrap();
+    h.kernel
+        .cut(format!("{}notes/sub/c.txt", ikigai_knowledge::FILE_PREFIX).as_str());
+    h.kernel.cut("urn:knowledge:file:path:notes");
+    let answer = ingest(&h, &without).expect("one removed: nothing to lift");
+    assert!(
+        answer.contains("removed 1, unchanged 2") && answer.contains("deleted 3"),
+        "{answer}"
+    );
+    for gone in ["notes/a.txt", "notes/b.txt"] {
+        std::fs::remove_file(h.scratch.knowledge().join(gone)).unwrap();
+        h.kernel
+            .cut(format!("{}{gone}", ikigai_knowledge::FILE_PREFIX).as_str());
+    }
+    h.kernel.cut("urn:knowledge:file:path:notes");
+    let answer = ingest(&h, &without).expect("every document removed");
+    assert!(
+        answer.contains("removed 2") && answer.contains("deleted 10"),
+        "{answer}"
+    );
+    assert!(stored(&h, &source_graph("notes")).is_empty());
 }
