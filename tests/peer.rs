@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::*;
-use ikigai_core::{Capability, Error, Fallback, Kernel, Space, Verb};
+use ikigai_core::{Capability, Error, Fallback, Kernel, Request, Space, Verb};
 use ikigai_knowledge::{corpus_scope, source_scope, GRAPH_PREFIX, NEIGHBORHOOD_PREFIX};
 use ikigai_quic::{bind, connect_with, generate, serve_bounded_on, Identity, Minter, Session};
 use ikigai_resolve::MountedRemote;
@@ -83,29 +83,41 @@ fn peer(store: ikigai_store::DurableStore, grant: Capability) -> Arc<ikigai_quic
     )
 }
 
+/// How the host mounts its peer.
+#[derive(Clone, Copy, PartialEq)]
+enum Mount {
+    /// An override of `urn:iki:store:`, composed FIRST, as a host composes an override.
+    Override,
+    /// The same override with the mount's contract memo off (`contract_ttl(ZERO)`): every
+    /// read pays the `Meta` round trip that a read more than `CONTRACT_TTL` (5 s) after the
+    /// last one pays on a real host.
+    OverrideMemoOff,
+    /// A first-segment alias at `urn:peer:`, composed LAST, as a host composes an alias.
+    Alias,
+}
+
 /// The host: the module, the file mount, and its own `local` store, with the peer mounted
-/// either as an override of `urn:iki:store:` (composed FIRST, as an override must be) or as
-/// an alias at `urn:peer:` (composed last).
+/// as `how` says.
 fn host(
     scratch: &Scratch,
     local: Option<ikigai_store::DurableStore>,
     peer: Arc<ikigai_quic::QuicResolver>,
-    overriding: bool,
+    how: Mount,
 ) -> Kernel {
     let mut spaces: Vec<Arc<dyn Space>> = Vec::new();
-    if overriding {
-        spaces.push(Arc::new(MountedRemote::overriding(
-            peer.clone(),
-            "urn:iki:store:",
-            "quic://peer",
-        )));
+    if how != Mount::Alias {
+        let mut mount = MountedRemote::overriding(peer.clone(), "urn:iki:store:", "quic://peer");
+        if how == Mount::OverrideMemoOff {
+            mount = mount.contract_ttl(Duration::ZERO);
+        }
+        spaces.push(Arc::new(mount));
     }
     spaces.push(Arc::new(ikigai_knowledge::space()));
     spaces.push(Arc::new(mount(scratch)));
     if let Some(store) = local {
         spaces.push(Arc::new(ikigai_store::space(store)));
     }
-    if !overriding {
+    if how == Mount::Alias {
         spaces.push(Arc::new(MountedRemote::new(
             peer,
             "urn:peer:",
@@ -133,19 +145,26 @@ fn grants(scratch: &Scratch, graphs: &[&str]) -> Capability {
     Capability::scoped(scopes)
 }
 
-fn graphs(kernel: &Kernel, cap: &Capability) -> Result<String, Error> {
-    let iri = format!("{GRAPH_PREFIX}work");
-    issue(kernel, request(Verb::Source, &iri, &[]), cap).map(|r| text(&r))
+fn graphs_request() -> Request {
+    request(Verb::Source, &format!("{GRAPH_PREFIX}work"), &[])
 }
 
-fn neighborhood(kernel: &Kernel, nodes: &str, cap: &Capability) -> Result<String, Error> {
+fn graphs(kernel: &Kernel, cap: &Capability) -> Result<String, Error> {
+    issue(kernel, graphs_request(), cap).map(|r| text(&r))
+}
+
+fn neighborhood_request(nodes: &str) -> Request {
     let iri = format!("{NEIGHBORHOOD_PREFIX}{ITEM1}:depth:2");
     let args = [
         ("corpus", "work"),
         ("nodes", nodes),
         ("as", "application/n-triples"),
     ];
-    issue(kernel, request(Verb::Source, &iri, &args), cap).map(|r| text(&r))
+    request(Verb::Source, &iri, &args)
+}
+
+fn neighborhood(kernel: &Kernel, nodes: &str, cap: &Capability) -> Result<String, Error> {
+    issue(kernel, neighborhood_request(nodes), cap).map(|r| text(&r))
 }
 
 /// A store holding only `graph`, with one statement in it, written by its own kernel.
@@ -174,7 +193,7 @@ fn beside_an_aliased_peer_a_corpus_reads_the_local_store_only() {
     let s = setup("peer-alias");
     // The host's own store holds `acme`; the peer's holds the seeded `default` and `acme`.
     let resolver = peer(seeded_store(), Capability::root());
-    let kernel = host(&s, Some(store_of(ACME)), resolver, false);
+    let kernel = host(&s, Some(store_of(ACME)), resolver, Mount::Alias);
     // The corpus asks `urn:iki:store:graphs`, which the local store answers: the peer's
     // `default` is not in it, though the peer holds it and the caller may read it.
     assert_eq!(
@@ -197,7 +216,7 @@ fn an_override_mount_replaces_the_local_store_for_every_corpus() {
     let s = setup("peer-override");
     let resolver = peer(seeded_store(), Capability::root());
     // The host's own store holds only LATE: an override hides it whole.
-    let kernel = host(&s, Some(store_of(LATE)), resolver, true);
+    let kernel = host(&s, Some(store_of(LATE)), resolver, Mount::Override);
     assert_eq!(
         graphs(&kernel, &Capability::root()).unwrap(),
         format!("{ACME}\n{DEFAULT}\n")
@@ -212,7 +231,7 @@ fn the_peer_grant_narrows_even_a_root_caller_here() {
         seeded_store(),
         Capability::scoped([cap_read_graph(DEFAULT)]),
     );
-    let kernel = host(&s, None, resolver, true);
+    let kernel = host(&s, None, resolver, Mount::Override);
     assert_eq!(
         graphs(&kernel, &Capability::root()).unwrap(),
         format!("{DEFAULT}\n")
@@ -234,9 +253,11 @@ fn the_peer_grant_narrows_even_a_root_caller_here() {
 fn a_write_on_the_peer_is_read_at_once_because_the_host_caches_nothing_of_it() {
     let s = setup("peer-fresh");
     let resolver = peer(seeded_store(), Capability::root());
-    let kernel = host(&s, None, resolver, true);
+    let kernel = host(&s, None, resolver, Mount::Override);
     let before = graphs(&kernel, &Capability::root()).unwrap();
     assert_eq!(before, format!("{ACME}\n{DEFAULT}\n"));
+    // Nothing a mount answered is held here, so neither is the list built on it.
+    assert!(!kernel.is_cached(&graphs_request(), &Capability::root()));
     // A write on the peer, by the peer's own kernel (the one writer of its path): the
     // override mount forwards this Sink there unchanged.
     let quad = format!("<{ITEM3}> <http://purl.org/dc/terms/title> \"late\" <{LATE}> .\n");
@@ -265,6 +286,8 @@ fn a_write_on_the_local_store_cuts_what_the_host_cached() {
     let kernel = kernel_with_store(&s, store.clone());
     let before = graphs(&kernel, &Capability::root()).unwrap();
     assert_eq!(before, format!("{ACME}\n{DEFAULT}\n"));
+    // Held BEFORE the write, so the read after it shows the write cut it.
+    assert!(kernel.is_cached(&graphs_request(), &Capability::root()));
     // Written through the SAME kernel, as the one writer of the path would.
     let quad = format!("<{ITEM3}> <http://purl.org/dc/terms/title> \"late\" <{LATE}> .\n");
     issue(
@@ -277,6 +300,7 @@ fn a_write_on_the_local_store_cuts_what_the_host_cached() {
         &Capability::root(),
     )
     .expect("writing the store");
+    assert!(!kernel.is_cached(&graphs_request(), &Capability::root()));
     assert_eq!(
         graphs(&kernel, &Capability::root()).unwrap(),
         format!("{ACME}\n{DEFAULT}\n{LATE}\n")
@@ -285,9 +309,12 @@ fn a_write_on_the_local_store_cuts_what_the_host_cached() {
 
 // ------------------------------------------------------------------ cost
 
-/// The median of `runs` calls of `f`, each with its own `nodes=` (so each is a NEW answer
-/// for the endpoint), and the median of `runs` repeats of one (a cache hit after the first).
-fn measure(label: &str, kernel: &Kernel, cap: &Capability, runs: usize) {
+/// One sample of the first graph list (in whatever process state the call finds), then the
+/// median of `runs` repeats of it; the median of `runs` neighborhoods each with its own
+/// `nodes=` (so each is a NEW answer for the endpoint); and the median of `runs` repeats of
+/// one. After the repeats it ASSERTS whether the host holds the answer: `cached` for a local
+/// store, never across the hop.
+fn measure(label: &str, kernel: &Kernel, cap: &Capability, runs: usize, cached: bool) {
     let median = |mut d: Vec<Duration>| {
         d.sort();
         d[d.len() / 2]
@@ -304,6 +331,7 @@ fn measure(label: &str, kernel: &Kernel, cap: &Capability, runs: usize) {
             })
             .collect(),
     );
+    assert_eq!(kernel.is_cached(&graphs_request(), cap), cached, "{label}");
     let new_hood = median(
         (0..runs)
             .map(|i| {
@@ -323,9 +351,34 @@ fn measure(label: &str, kernel: &Kernel, cap: &Capability, runs: usize) {
             })
             .collect(),
     );
+    assert_eq!(
+        kernel.is_cached(&neighborhood_request("100"), cap),
+        cached,
+        "{label}"
+    );
     eprintln!(
-        "measure {label}: graph list first {first_list:?}, repeated {warm_list:?}; \
+        "measure {label}: graph list first {first_list:?} (one sample), repeated {warm_list:?}; \
          neighborhood depth 2 new {new_hood:?}, repeated {warm_hood:?} (median of {runs})"
+    );
+}
+
+/// The store's own graph list, read by its store name `iri` through `kernel`: the median of
+/// `runs` calls. For the alias mount, which no corpus read reaches today.
+fn measure_store_list(label: &str, kernel: &Kernel, iri: &str, runs: usize) {
+    let mut d: Vec<Duration> = (0..runs)
+        .map(|_| {
+            let start = now();
+            let listed = issue(kernel, request(Verb::Source, iri, &[]), &Capability::root())
+                .map(|r| text(&r))
+                .unwrap();
+            assert!(listed.contains(DEFAULT), "{listed}");
+            start.elapsed()
+        })
+        .collect();
+    d.sort();
+    eprintln!(
+        "measure {label}: {iri} {:?} (median of {runs})",
+        d[d.len() / 2]
     );
 }
 
@@ -335,12 +388,40 @@ fn measure_a_corpus_over_a_local_store_and_over_a_peer() {
     let s = setup("measure");
     let cap = grants(&s, &[DEFAULT, ACME]);
     let local = kernel_with_store(&s, seeded_store());
-    measure("local", &local, &cap, runs);
-    let remote = host(&s, None, peer(seeded_store(), Capability::root()), true);
-    measure("peer", &remote, &cap, runs);
+    measure("local", &local, &cap, runs, true);
+    let remote = host(
+        &s,
+        None,
+        peer(seeded_store(), Capability::root()),
+        Mount::Override,
+    );
+    measure("peer, override", &remote, &cap, runs, false);
+    let cold = host(
+        &s,
+        None,
+        peer(seeded_store(), Capability::root()),
+        Mount::OverrideMemoOff,
+    );
+    measure(
+        "peer, override, contract memo off",
+        &cold,
+        &cap,
+        runs,
+        false,
+    );
     // Both answered the same thing.
     assert_eq!(
         neighborhood(&local, "100", &cap).unwrap(),
         neighborhood(&remote, "100", &cap).unwrap()
     );
+    // The store's list itself, local and through each mount kind.
+    measure_store_list("local store", &local, "urn:iki:store:graphs", runs);
+    measure_store_list("override", &remote, "urn:iki:store:graphs", runs);
+    let aliased = host(
+        &s,
+        None,
+        peer(seeded_store(), Capability::root()),
+        Mount::Alias,
+    );
+    measure_store_list("alias", &aliased, "urn:peer:iki:store:graphs", runs);
 }
