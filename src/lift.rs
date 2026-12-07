@@ -108,6 +108,7 @@ const OA_START: &str = "http://www.w3.org/ns/oa#start";
 const OA_END: &str = "http://www.w3.org/ns/oa#end";
 const REVISION: &str = "https://ikigai-rs.dev/ns/knowledge#revision";
 const STATEMENTS: &str = "https://ikigai-rs.dev/ns/knowledge#statements";
+const LIFTED_UNDER: &str = "https://ikigai-rs.dev/ns/knowledge#liftedUnder";
 const TEXT: &str = "text/plain";
 const TURTLE: &str = "text/turtle";
 const NTRIPLES: &str = "application/n-triples";
@@ -1000,15 +1001,23 @@ async fn read_paged(
     Ok(out)
 }
 
+/// The record as read: each document, the mode statements, the lift fingerprint statements.
+type RecordRead = (
+    BTreeMap<String, Recorded>,
+    BTreeSet<String>,
+    BTreeSet<String>,
+);
+
 /// Read the record graph in bounded pieces: each document's revisions and statements, by
 /// its alias, and the mode statements it holds.
-async fn read_record(
-    inv: &Invocation<'_>,
-    record: &str,
-    limits: ReadLimits,
-) -> Result<(BTreeMap<String, Recorded>, BTreeSet<String>)> {
+async fn read_record(inv: &Invocation<'_>, record: &str, limits: ReadLimits) -> Result<RecordRead> {
     let mut out: BTreeMap<String, Recorded> = BTreeMap::new();
     let modes = read_paged(inv, record, MODE, limits)
+        .await?
+        .iter()
+        .map(|t| t.to_string())
+        .collect();
+    let fingerprints = read_paged(inv, record, LIFTED_UNDER, limits)
         .await?
         .iter()
         .map(|t| t.to_string())
@@ -1035,7 +1044,7 @@ async fn read_record(
             );
         }
     }
-    Ok((out, modes))
+    Ok((out, modes, fingerprints))
 }
 
 /// `DELETE DATA` then `INSERT DATA` on `graph` through ikigai-store's narrow door, in as many
@@ -1181,11 +1190,34 @@ impl Endpoint for IngestEndpoint {
             )));
         };
         // The mapping before any document: a caller who may not read it is refused first.
-        if let Some(mapping) = &config.mapping {
-            read_mapping(inv, source, mapping).await?;
-        }
+        let mapping_text = match &config.mapping {
+            Some(mapping) => Some(read_mapping(inv, source, mapping).await?),
+            None => None,
+        };
+        // What a document's lift depends on besides the document: the declared lift, the
+        // declared mapping and its text. A document whose revision is the one the record
+        // settled, under the same fingerprint, states what the record holds: it is not lifted.
+        let fingerprint = Triple::new(
+            NamedNode::new_unchecked(source_iri(source)),
+            NamedNode::new_unchecked(LIFTED_UNDER),
+            Literal::new_simple_literal(
+                blake3::hash(
+                    format!(
+                        "{}\n{}\n{}",
+                        config.lift.as_deref().unwrap_or(""),
+                        config.mapping.as_deref().unwrap_or(""),
+                        mapping_text.as_deref().unwrap_or("")
+                    )
+                    .as_bytes(),
+                )
+                .to_hex()
+                .to_string(),
+            ),
+        )
+        .to_string();
         let ids = documents(inv, source, &base, &config.include).await?;
-        let (recorded, recorded_modes) = read_record(inv, &record, self.limits).await?;
+        let (recorded, recorded_modes, recorded_fingerprints) =
+            read_record(inv, &record, self.limits).await?;
         // What each document states now, lifted under the caller's capability.
         let mut now: BTreeMap<String, Current> = BTreeMap::new();
         let mut left_out = 0;
@@ -1206,6 +1238,29 @@ impl Endpoint for IngestEndpoint {
                 left_out += 1;
                 continue;
             }
+            let bytes = inv.source(&iri(&alias)?).await?.bytes;
+            let revision = format!(
+                "{}{}",
+                crate::REVISION_ALGORITHM,
+                blake3::hash(&bytes).to_hex()
+            );
+            // The record's own statements stand for a document it settled at this revision
+            // under this lift and mapping: nothing is lifted, so a no-change ingest lifts
+            // nothing.
+            if recorded_fingerprints.contains(&fingerprint) {
+                if let Some(before) = recorded.get(&alias) {
+                    if before.revision() == Some(revision.as_str()) {
+                        now.insert(
+                            alias,
+                            Current {
+                                revision,
+                                statements: before.statements.clone(),
+                            },
+                        );
+                        continue;
+                    }
+                }
+            }
             let triples = lift_of(inv, &alias, source, &config).await?;
             if let Some(t) = triples.iter().find(|t| {
                 matches!(t.subject, NamedOrBlankNode::BlankNode(_))
@@ -1217,12 +1272,6 @@ impl Endpoint for IngestEndpoint {
                      name every resource with an IRI"
                 )));
             }
-            let bytes = inv.source(&iri(&alias)?).await?.bytes;
-            let revision = format!(
-                "{}{}",
-                crate::REVISION_ALGORITHM,
-                blake3::hash(&bytes).to_hex()
-            );
             // A statement whose record line would not fit one update is left out and counted.
             let mut statements = lines(&triples);
             statements.retain(|s| {
@@ -1321,6 +1370,16 @@ impl Endpoint for IngestEndpoint {
         if !recorded_modes.contains(&mode) {
             settle_insert.insert(mode);
         }
+        // Settled last, with the documents: a stop before it leaves the old fingerprint (or
+        // none), and the next ingest lifts every document again.
+        let stale_fingerprints: BTreeSet<String> = recorded_fingerprints
+            .iter()
+            .filter(|f| **f != fingerprint)
+            .cloned()
+            .collect();
+        if !recorded_fingerprints.contains(&fingerprint) {
+            settle_insert.insert(fingerprint.clone());
+        }
         // In an order from which the next ingest recovers wherever this one stops, so the
         // documents' graph never holds a statement the record does not name:
         // 1. the record names each changed document's old and new statements, pending, so
@@ -1340,6 +1399,7 @@ impl Endpoint for IngestEndpoint {
             .difference(&settle_insert)
             .cloned()
             .chain(stale_modes)
+            .chain(stale_fingerprints)
             .collect();
         update(inv, &record, &settle_delete, &BTreeSet::new()).await?;
         update(inv, &record, &forget, &BTreeSet::new()).await?;

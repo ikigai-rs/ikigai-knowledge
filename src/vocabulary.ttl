@@ -193,3 +193,9 @@ knowledge:Read a rdfs:Resource ;
     rdfs:isDefinedBy <https://ikigai-rs.dev/ns/knowledge> ;
     rdfs:label "read"@en ;
     rdfs:comment "The mode in which the files are only read: the store's copy follows them and nothing writes either back. The mode of a declaration that states none."@en .
+
+knowledge:liftedUnder a rdf:Property ;
+    rdfs:isDefinedBy <https://ikigai-rs.dev/ns/knowledge> ;
+    rdfs:label "lifted under"@en ;
+    rdfs:comment "On a source's own IRI in its ingest record (urn:knowledge:record:source:{s}): the BLAKE3 digest, in hexadecimal, of the lift, the mapping and the mapping's text its documents were last ingested under. A document settled at its current revision under the same digest is not lifted again."@en ;
+    rdfs:range xsd:string .

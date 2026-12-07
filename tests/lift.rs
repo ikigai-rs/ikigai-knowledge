@@ -45,7 +45,7 @@ CONSTRUCT {
 }";
 
 /// The stub lift: one block per non-blank line of `src=`, and one shared statement.
-struct StubLift(Arc<AtomicUsize>);
+struct StubLift(Arc<AtomicUsize>, bool);
 
 #[async_trait]
 impl Endpoint for StubLift {
@@ -73,7 +73,8 @@ impl Endpoint for StubLift {
             }
             at += line.chars().count();
         }
-        Ok(Representation::new(ReprType::new("text/turtle"), out.into_bytes()).cacheable())
+        let repr = Representation::new(ReprType::new("text/turtle"), out.into_bytes());
+        Ok(if self.1 { repr.cacheable() } else { repr })
     }
 
     fn describe(&self) -> Description {
@@ -86,16 +87,16 @@ impl Endpoint for StubLift {
 }
 
 /// The stub mapping: the query's text.
-struct StubMapping(String);
+struct StubMapping(Arc<std::sync::Mutex<String>>, bool);
 
 #[async_trait]
 impl Endpoint for StubMapping {
     async fn invoke(&self, _inv: &Invocation<'_>) -> ikigai_core::Result<Representation> {
-        Ok(Representation::new(
+        let repr = Representation::new(
             ReprType::new("application/sparql-query"),
-            self.0.clone().into_bytes(),
-        )
-        .cacheable())
+            self.0.lock().unwrap().clone().into_bytes(),
+        );
+        Ok(if self.1 { repr.cacheable() } else { repr })
     }
 
     fn describe(&self) -> Description {
@@ -110,9 +111,21 @@ struct Host {
     scratch: Scratch,
     kernel: Kernel,
     lifts: Arc<AtomicUsize>,
+    /// The text `urn:test:mapping` answers.
+    mapping: Arc<std::sync::Mutex<String>>,
 }
 
 fn host_with(tag: &str, mapping: &str) -> Host {
+    host_opts(tag, mapping, true)
+}
+
+/// A host whose lift and mapping are not cacheable, so every ingest that asks the lift runs it
+/// (the count in `lifts` is then the number of lifts an ingest asked for).
+fn host_uncached(tag: &str) -> Host {
+    host_opts(tag, MAPPING, false)
+}
+
+fn host_opts(tag: &str, mapping: &str, cacheable: bool) -> Host {
     let scratch = Scratch::new(tag);
     scratch.declare("notes", DECLARATION);
     write(&scratch, "notes/a.txt", "Alpha one.\n\nAlpha two.\n");
@@ -120,14 +133,19 @@ fn host_with(tag: &str, mapping: &str) -> Host {
     write(&scratch, "notes/sub/c.txt", "Gamma.\n");
     write(&scratch, "notes/skip.md", "Not included.\n");
     let lifts = Arc::new(AtomicUsize::new(0));
+    let mapping_text = Arc::new(std::sync::Mutex::new(mapping.to_string()));
     let stubs = EndpointSpace::new()
         .bind(
             UriTemplate::parse("urn:test:lift").unwrap(),
-            StubLift(lifts.clone()),
+            StubLift(lifts.clone(), cacheable),
         )
         .bind(
             UriTemplate::parse("urn:test:mapping").unwrap(),
-            StubMapping(mapping.to_string()),
+            StubMapping(mapping_text.clone(), cacheable),
+        )
+        .bind(
+            UriTemplate::parse("urn:test:mapping2").unwrap(),
+            StubMapping(mapping_text.clone(), cacheable),
         );
     let store = ikigai_store::DurableStore::in_memory().expect("a store");
     let spaces: Vec<Arc<dyn Space>> = vec![
@@ -142,6 +160,7 @@ fn host_with(tag: &str, mapping: &str) -> Host {
         scratch,
         kernel,
         lifts,
+        mapping: mapping_text,
     }
 }
 
@@ -686,11 +705,11 @@ fn a_document_name_with_a_comma_is_left_out_and_reads_no_second_resource() {
     let stubs = EndpointSpace::new()
         .bind(
             UriTemplate::parse("urn:test:lift").unwrap(),
-            StubLift(Arc::new(AtomicUsize::new(0))),
+            StubLift(Arc::new(AtomicUsize::new(0)), true),
         )
         .bind(
             UriTemplate::parse("urn:test:mapping").unwrap(),
-            StubMapping(MAPPING.to_string()),
+            StubMapping(Arc::new(std::sync::Mutex::new(MAPPING.to_string())), true),
         )
         .bind(UriTemplate::parse("urn:test:base").unwrap(), CommaBase)
         .bind(
@@ -823,6 +842,77 @@ fn a_sink_as_the_http_door_builds_it_runs_ingest() {
     assert!(
         matches!(&err, Error::InvalidArgument { name, .. } if name == "content"),
         "{err:?}"
+    );
+}
+
+/// Review 6, run 3, item 1: only changed documents are lifted. The lift is not cacheable, so
+/// every call it gets is counted.
+#[test]
+fn an_ingest_lifts_only_the_documents_whose_revision_changed() {
+    let h = host_uncached("ingest-skip");
+    let cap = caller(&h, &[]);
+    ingest(&h, &cap).expect("the first ingest");
+    let first = h.lifts.load(Ordering::SeqCst);
+    assert_eq!(first, 3, "each of the three documents was lifted");
+    let again = ingest(&h, &cap).expect("a no-change ingest");
+    assert!(again.contains("unchanged 3"), "{again}");
+    assert_eq!(
+        h.lifts.load(Ordering::SeqCst),
+        first,
+        "a no-change ingest lifts nothing"
+    );
+    write(&h.scratch, "notes/b.txt", "Beta changed.\n");
+    h.kernel.cut("urn:knowledge:file:path:notes/b.txt");
+    h.kernel.cut("urn:knowledge:file:path:notes");
+    let changed = ingest(&h, &cap).expect("a changed document");
+    assert!(
+        changed.contains("replaced 1") && changed.contains("unchanged 2"),
+        "{changed}"
+    );
+    assert_eq!(
+        h.lifts.load(Ordering::SeqCst),
+        first + 1,
+        "only the changed document was lifted"
+    );
+}
+
+/// Review 6, run 3, item 6: a changed mapping, and a changed declaration, lift every document
+/// again, though no document changed.
+#[test]
+fn a_changed_mapping_and_a_changed_declaration_lift_every_document_again() {
+    let h = host_uncached("ingest-refingerprint");
+    let cap = caller(&h, &[]);
+    ingest(&h, &cap).expect("the first ingest");
+    let first = h.lifts.load(Ordering::SeqCst);
+    // The mapping's text changes: its statements are the same, the lift is not skipped.
+    h.mapping
+        .lock()
+        .unwrap()
+        .push_str("\n# a changed mapping\n");
+    h.kernel.cut("urn:test:mapping");
+    let again = ingest(&h, &cap).expect("after the mapping changed");
+    assert!(again.contains("unchanged 3"), "{again}");
+    assert_eq!(
+        h.lifts.load(Ordering::SeqCst),
+        first + 3,
+        "every document was lifted again"
+    );
+    // Settled under the new mapping: nothing is lifted again.
+    ingest(&h, &cap).expect("a no-change ingest");
+    assert_eq!(h.lifts.load(Ordering::SeqCst), first + 3);
+    // The declaration names another mapping.
+    h.scratch.declare(
+        "notes",
+        &DECLARATION.replace("urn:test:mapping>", "urn:test:mapping2>"),
+    );
+    h.kernel
+        .cut("urn:knowledge:file:path:source/notes.ttl");
+    let third = ingest(&h, &cap).expect("after the declaration changed");
+    assert!(third.contains("unchanged 3"), "{third}");
+    assert_eq!(
+        h.lifts.load(Ordering::SeqCst),
+        first + 6,
+        "every document was lifted again"
     );
 }
 
