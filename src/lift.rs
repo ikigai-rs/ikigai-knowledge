@@ -1255,6 +1255,8 @@ impl Endpoint for IngestEndpoint {
         let mut now: BTreeMap<String, Current> = BTreeMap::new();
         let mut left_out = 0;
         let mut too_long = 0;
+        let mut lifted = 0;
+        let mut probe: Option<String> = None;
         for id in &ids {
             let alias = document_iri(source, id);
             // A name past the record's bound refuses the ingest, before anything is written.
@@ -1271,6 +1273,7 @@ impl Endpoint for IngestEndpoint {
                 left_out += 1;
                 continue;
             }
+            probe.get_or_insert_with(|| alias.clone());
             let bytes = inv.source(&iri(&alias)?).await?.bytes;
             let revision = format!(
                 "{}{}",
@@ -1294,6 +1297,7 @@ impl Endpoint for IngestEndpoint {
                     }
                 }
             }
+            lifted += 1;
             let triples = lift_of(inv, &alias, source, &config).await?;
             if let Some(t) = triples.iter().find(|t| {
                 matches!(t.subject, NamedOrBlankNode::BlankNode(_))
@@ -1323,6 +1327,16 @@ impl Endpoint for IngestEndpoint {
                     statements,
                 },
             );
+        }
+        // One caller, one answer: a no-change ingest needs the lift's grant as much as one that
+        // lifts, so when nothing was lifted the lift is asked once, for the first document, and
+        // only a refusal of the caller's grant counts (the answer is thrown away).
+        if lifted == 0 && config.lift.is_some() {
+            if let Some(alias) = &probe {
+                if let Err(denied @ Error::Denied(_)) = lift_of(inv, alias, source, &config).await {
+                    return Err(denied);
+                }
+            }
         }
         let (mut added, mut replaced, mut removed, mut unchanged) = (0, 0, 0, 0);
         let mut deleted: BTreeSet<String> = BTreeSet::new();
@@ -1410,9 +1424,6 @@ impl Endpoint for IngestEndpoint {
             .filter(|f| **f != fingerprint)
             .cloned()
             .collect();
-        if !recorded_fingerprints.contains(&fingerprint) {
-            settle_insert.insert(fingerprint.clone());
-        }
         // In an order from which the next ingest recovers wherever this one stops, so the
         // documents' graph never holds a statement the record does not name:
         // 1. the record names each changed document's old and new statements, pending, so
@@ -1424,6 +1435,11 @@ impl Endpoint for IngestEndpoint {
         //    document that is gone.
         // Every step is written in updates under UPDATE_BYTES, inserts before deletes in the
         // record, so a stop between two updates leaves a document pending, never unnamed.
+        // The old fingerprints go first, before any document is settled under the new one, and
+        // the new one is written last: a stop between leaves NO fingerprint, so the next
+        // ingest lifts every document again, never one settled under a mapping that is gone
+        // beside a fingerprint that reads as current.
+        update(inv, &record, &stale_fingerprints, &BTreeSet::new()).await?;
         update(inv, &record, &BTreeSet::new(), &pend_insert).await?;
         update(inv, &record, &pend_delete, &BTreeSet::new()).await?;
         update(inv, &graph, &deleted, &inserted).await?;
@@ -1432,10 +1448,18 @@ impl Endpoint for IngestEndpoint {
             .difference(&settle_insert)
             .cloned()
             .chain(stale_modes)
-            .chain(stale_fingerprints)
             .collect();
         update(inv, &record, &settle_delete, &BTreeSet::new()).await?;
         update(inv, &record, &forget, &BTreeSet::new()).await?;
+        if !recorded_fingerprints.contains(&fingerprint) {
+            update(
+                inv,
+                &record,
+                &BTreeSet::new(),
+                &BTreeSet::from([fingerprint]),
+            )
+            .await?;
+        }
         let documents = now.len();
         let noun = if documents == 1 {
             "document"

@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use common::*;
 use ikigai_core::{
     Capability, Description, Endpoint, EndpointSpace, Error, Fallback, Invocation, Iri, Kernel,
-    ReprType, Representation, Request, Space, UriTemplate, Verb,
+    ReprType, Representation, Request, Resolution, Scope, Space, UriTemplate, Verb,
 };
 use ikigai_knowledge::{
     document_iri, lift_iri, record_graph, source_graph, source_scope, CHUNK_PREFIX,
@@ -107,12 +107,64 @@ impl Endpoint for StubMapping {
     }
 }
 
+/// The store's space, its `graph-update` door failing on the `fail_at`-th call (1-based; 0
+/// never fails), counting every call in `calls`.
+struct Failing {
+    inner: Arc<dyn Space>,
+    calls: Arc<AtomicUsize>,
+    fail_at: Arc<AtomicUsize>,
+}
+
+struct FailingEndpoint {
+    inner: Arc<dyn Endpoint>,
+    calls: Arc<AtomicUsize>,
+    fail_at: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Endpoint for FailingEndpoint {
+    async fn invoke(&self, inv: &Invocation<'_>) -> ikigai_core::Result<Representation> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == self.fail_at.load(Ordering::SeqCst) {
+            return Err(Error::Unavailable(format!(
+                "update {n} stopped by the test"
+            )));
+        }
+        self.inner.invoke(inv).await
+    }
+
+    fn describe(&self) -> Description {
+        self.inner.describe()
+    }
+}
+
+impl Space for Failing {
+    fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+        let update = request.target.as_str() == "urn:iki:store:graph-update";
+        let resolution = self.inner.resolve(request, scope);
+        if !update {
+            return resolution;
+        }
+        let (calls, fail_at) = (self.calls.clone(), self.fail_at.clone());
+        resolution.map_endpoint(move |inner| {
+            Arc::new(FailingEndpoint {
+                inner,
+                calls,
+                fail_at,
+            })
+        })
+    }
+}
+
 struct Host {
     scratch: Scratch,
     kernel: Kernel,
     lifts: Arc<AtomicUsize>,
     /// The text `urn:test:mapping` answers.
     mapping: Arc<std::sync::Mutex<String>>,
+    /// How many store updates were sent, and the one (1-based, 0 never) that fails.
+    calls: Arc<AtomicUsize>,
+    fail_at: Arc<AtomicUsize>,
 }
 
 fn host_with(tag: &str, mapping: &str) -> Host {
@@ -144,14 +196,24 @@ fn host_opts(tag: &str, mapping: &str, cacheable: bool) -> Host {
             StubMapping(mapping_text.clone(), cacheable),
         )
         .bind(
+            UriTemplate::parse("urn:test:lift2").unwrap(),
+            StubLift(lifts.clone(), cacheable),
+        )
+        .bind(
             UriTemplate::parse("urn:test:mapping2").unwrap(),
             StubMapping(mapping_text.clone(), cacheable),
         );
     let store = ikigai_store::DurableStore::in_memory().expect("a store");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fail_at = Arc::new(AtomicUsize::new(0));
     let spaces: Vec<Arc<dyn Space>> = vec![
         Arc::new(ikigai_knowledge::space()),
         Arc::new(mount(&scratch)),
-        Arc::new(ikigai_store::space(store)),
+        Arc::new(Failing {
+            inner: Arc::new(ikigai_store::space(store)),
+            calls: calls.clone(),
+            fail_at: fail_at.clone(),
+        }),
         Arc::new(ikigai_sparql::space()),
         Arc::new(stubs),
     ];
@@ -161,6 +223,8 @@ fn host_opts(tag: &str, mapping: &str, cacheable: bool) -> Host {
         kernel,
         lifts,
         mapping: mapping_text,
+        calls,
+        fail_at,
     }
 }
 
@@ -836,6 +900,7 @@ fn a_sink_as_the_http_door_builds_it_runs_ingest() {
             "content-type",
             ikigai_core::ArgRef::Inline(b"text/plain".to_vec()),
         )
+        .with_arg("as", ikigai_core::ArgRef::Inline(b"text/plain".to_vec()))
     };
     issue(&h.kernel, door(b""), &caller(&h, &[])).expect("the door's own names are tolerated");
     let err = issue(&h.kernel, door(b"x"), &caller(&h, &[])).unwrap_err();
@@ -858,8 +923,8 @@ fn an_ingest_lifts_only_the_documents_whose_revision_changed() {
     assert!(again.contains("unchanged 3"), "{again}");
     assert_eq!(
         h.lifts.load(Ordering::SeqCst),
-        first,
-        "a no-change ingest lifts nothing"
+        first + 1,
+        "a no-change ingest lifts no document, and asks the lift once for the caller's grant"
     );
     write(&h.scratch, "notes/b.txt", "Beta changed.\n");
     h.kernel.cut("urn:knowledge:file:path:notes/b.txt");
@@ -871,8 +936,8 @@ fn an_ingest_lifts_only_the_documents_whose_revision_changed() {
     );
     assert_eq!(
         h.lifts.load(Ordering::SeqCst),
-        first + 1,
-        "only the changed document was lifted"
+        first + 2,
+        "only the changed document was lifted (and the no-change ingest's one probe)"
     );
 }
 
@@ -899,7 +964,11 @@ fn a_changed_mapping_and_a_changed_declaration_lift_every_document_again() {
     );
     // Settled under the new mapping: nothing is lifted again.
     ingest(&h, &cap).expect("a no-change ingest");
-    assert_eq!(h.lifts.load(Ordering::SeqCst), first + 3);
+    assert_eq!(
+        h.lifts.load(Ordering::SeqCst),
+        first + 4,
+        "three, and the one probe"
+    );
     // The declaration names another mapping.
     h.scratch.declare(
         "notes",
@@ -910,7 +979,7 @@ fn a_changed_mapping_and_a_changed_declaration_lift_every_document_again() {
     assert!(third.contains("unchanged 3"), "{third}");
     assert_eq!(
         h.lifts.load(Ordering::SeqCst),
-        first + 6,
+        first + 7,
         "every document was lifted again"
     );
 }
@@ -1208,6 +1277,214 @@ fn rdf_just_over_the_byte_bound_is_refused_in_words() {
             "{} bytes of RDF, more than the {bound}",
             bound + 1
         )),
+        "{err}"
+    );
+}
+
+// ------------------------------------------------------------- review 7, run B
+
+fn record_has(h: &Host, predicate: &str) -> usize {
+    stored(h, &record_graph("notes"))
+        .iter()
+        .filter(|l| l.contains(predicate))
+        .count()
+}
+
+/// Run B, item 1 (pin): after a changed mapping the record holds ONE fingerprint, not the old
+/// beside the new.
+#[test]
+fn a_changed_mapping_leaves_one_fingerprint_in_the_record() {
+    let h = host_uncached("ingest-one-fingerprint");
+    let cap = caller(&h, &[]);
+    ingest(&h, &cap).unwrap();
+    assert_eq!(record_has(&h, "#liftedUnder"), 1);
+    h.mapping.lock().unwrap().push_str("\n# changed\n");
+    h.kernel.cut("urn:test:mapping");
+    ingest(&h, &cap).unwrap();
+    assert_eq!(
+        record_has(&h, "#liftedUnder"),
+        1,
+        "the old fingerprint stayed"
+    );
+}
+
+/// Run B, item 1 (pin): the lift's IRI is in the fingerprint, so a declaration that names
+/// another lift lifts every document again.
+#[test]
+fn a_declaration_naming_another_lift_lifts_every_document_again() {
+    let h = host_uncached("ingest-other-lift");
+    let cap = caller(&h, &[]);
+    ingest(&h, &cap).unwrap();
+    let first = h.lifts.load(Ordering::SeqCst);
+    h.scratch.declare(
+        "notes",
+        &DECLARATION.replace("urn:test:lift>", "urn:test:lift2>"),
+    );
+    h.kernel.cut("urn:knowledge:file:path:source/notes.ttl");
+    ingest(&h, &cap).unwrap();
+    assert_eq!(h.lifts.load(Ordering::SeqCst), first + 3);
+}
+
+/// Run B, item 1: three documents, the mapping changes, the ingest is stopped at each of its
+/// updates in turn, the mapping is kept or put back, and one clean run leaves the graph what
+/// a clean ingest under that mapping states, and a run after it changes nothing.
+#[test]
+fn a_stop_at_any_update_over_a_changed_mapping_is_repaired_whether_it_is_kept_or_reverted() {
+    const OTHER: &str = "PREFIX oa: <http://www.w3.org/ns/oa#>
+CONSTRUCT { ?b <urn:test:other> ?line . } WHERE { ?b <urn:test:line> ?line . }";
+    let change = |h: &Host| {
+        *h.mapping.lock().unwrap() = OTHER.to_string();
+        h.kernel.cut("urn:test:mapping");
+    };
+    let revert = |h: &Host| {
+        *h.mapping.lock().unwrap() = MAPPING.to_string();
+        h.kernel.cut("urn:test:mapping");
+    };
+    let clean = |keep: bool| {
+        let h = host_uncached("ingest-mapping-clean");
+        let cap = caller(&h, &[]);
+        ingest(&h, &cap).unwrap();
+        change(&h);
+        if !keep {
+            revert(&h);
+        }
+        ingest(&h, &cap).unwrap();
+        stored(&h, &source_graph("notes"))
+    };
+    let (kept, reverted) = (clean(true), clean(false));
+    assert_ne!(kept, reverted);
+    let total = {
+        let h = host_uncached("ingest-mapping-count");
+        let cap = caller(&h, &[]);
+        ingest(&h, &cap).unwrap();
+        change(&h);
+        let before = h.calls.load(Ordering::SeqCst);
+        ingest(&h, &cap).unwrap();
+        h.calls.load(Ordering::SeqCst) - before
+    };
+    assert!(total >= 6, "{total}");
+    let mut short = Vec::new();
+    for stop in 1..=total {
+        for keep in [true, false] {
+            let h = host_uncached("ingest-mapping-stop");
+            let cap = caller(&h, &[]);
+            ingest(&h, &cap).unwrap();
+            change(&h);
+            h.fail_at
+                .store(h.calls.load(Ordering::SeqCst) + stop, Ordering::SeqCst);
+            let err = ingest(&h, &cap).unwrap_err();
+            assert!(err.to_string().contains("stopped by the test"), "{err}");
+            h.fail_at.store(0, Ordering::SeqCst);
+            if !keep {
+                revert(&h);
+            }
+            ingest(&h, &cap).unwrap();
+            let want = if keep { &kept } else { &reverted };
+            if &stored(&h, &source_graph("notes")) != want {
+                short.push(format!("stop {stop} of {total}, kept {keep}"));
+            }
+            let again = ingest(&h, &cap).unwrap();
+            assert!(
+                again.contains("replaced 0") && again.contains("inserted 0, deleted 0"),
+                "stop {stop}, kept {keep}: {again}"
+            );
+        }
+    }
+    assert!(
+        short.is_empty(),
+        "stale statements after:\n{}",
+        short.join("\n")
+    );
+}
+
+/// Run B, item 2: a caller without the lift's grant gets the same answer on a first ingest, on
+/// an ingest with one changed document, and on an ingest where nothing changed.
+#[test]
+fn a_caller_without_the_lifts_grant_is_denied_whether_or_not_a_document_changed() {
+    let h = host_uncached("ingest-grant-always");
+    let full = caller(&h, &[]);
+    let without = caller(&h, &[LIFT_SCOPE]);
+    assert!(
+        matches!(ingest(&h, &without), Err(Error::Denied(_))),
+        "first"
+    );
+    ingest(&h, &full).unwrap();
+    assert!(
+        matches!(ingest(&h, &without), Err(Error::Denied(_))),
+        "no change"
+    );
+    write(&h.scratch, "notes/b.txt", "Beta changed.\n");
+    h.kernel.cut("urn:knowledge:file:path:notes/b.txt");
+    h.kernel.cut("urn:knowledge:file:path:notes");
+    assert!(
+        matches!(ingest(&h, &without), Err(Error::Denied(_))),
+        "one changed"
+    );
+}
+
+/// Two faces of one listing, from two states: the names and the URIs differ in how many.
+struct SkewedBase;
+
+#[async_trait]
+impl Endpoint for SkewedBase {
+    async fn invoke(&self, inv: &Invocation<'_>) -> ikigai_core::Result<Representation> {
+        let target = inv.request.target.as_str();
+        if target == "urn:test:base" {
+            let body: &[u8] = if inv.request.args.contains_key("as") {
+                b"a.txt\n"
+            } else {
+                b"a.txt\nb.txt\n"
+            };
+            return Ok(Representation::new(
+                ReprType::new("text/uri-list"),
+                body.to_vec(),
+            ));
+        }
+        if inv.request.args.contains_key("as") {
+            return Err(Error::Endpoint("a file has no listing".to_string()));
+        }
+        Ok(Representation::new(
+            ReprType::new("text/turtle"),
+            b"<urn:test:s> <urn:test:p> \"o\" .\n".to_vec(),
+        ))
+    }
+
+    fn describe(&self) -> Description {
+        Description::new("skewed-base").verb(Verb::Source)
+    }
+}
+
+/// Run B, item 3 (pin): listings of different lengths refuse the ingest in words.
+#[test]
+fn listings_of_different_lengths_refuse_the_ingest() {
+    let scratch = Scratch::new("ingest-skewed");
+    scratch.declare(
+        "notes",
+        "<> <https://ikigai-rs.dev/ns/knowledge#documentBase> <urn:test:base/> .\n",
+    );
+    let stubs = EndpointSpace::new()
+        .bind(UriTemplate::parse("urn:test:base").unwrap(), SkewedBase)
+        .bind(
+            UriTemplate::parse("urn:test:base/{name}").unwrap(),
+            SkewedBase,
+        );
+    let store = ikigai_store::DurableStore::in_memory().expect("a store");
+    let spaces: Vec<Arc<dyn Space>> = vec![
+        Arc::new(ikigai_knowledge::space()),
+        Arc::new(mount(&scratch)),
+        Arc::new(ikigai_store::space(store)),
+        Arc::new(stubs),
+    ];
+    let kernel = Kernel::new(Arc::new(Fallback::new(spaces)));
+    let err = issue(
+        &kernel,
+        Request::new(Verb::Sink, Iri::parse(source_graph("notes")).unwrap()),
+        &Capability::root(),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("changed while it was read")
+            && err.to_string().contains("ingest again"),
         "{err}"
     );
 }

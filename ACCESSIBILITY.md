@@ -343,6 +343,7 @@ and before any conformance claim.
 | 2026-12-06 | The fifth line's sentence says what is measured (the record line), and says "statement" for one (ledger #4800, review 3) | `tests/lift.rs` and `tests/ingest_scale.rs` pin the words |
 | 2026-12-07 | Ingest's refusals of an undeclared argument and of a document name longer than 512 bytes, and its self-description naming all five answer lines and its refusals (ledger #4800, review 5) | `tests/lift.rs`: `a_sink_with_an_undeclared_argument_is_refused_and_writes_nothing`; `tests/ingest_scale.rs`: `a_document_name_past_the_records_bound_refuses_the_ingest_in_words` |
 | 2026-12-06 | A document's lift and structure, ingest's three lines and their refusals (ledger #4800) | `tests/lift.rs` and the conformance walk over eighteen endpoints |
+| 2026-12-07 | Ingest's two listing refusals ("the listing of <…> changed while it was read: N names and M URIs; ingest again", and a name with no last segment), and a lift denied on a no-change ingest (ledger #4800, review 7) | `tests/lift.rs`: `listings_of_different_lengths_refuse_the_ingest`, `a_caller_without_the_lifts_grant_is_denied_whether_or_not_a_document_changed` |
 
 ## References
 
