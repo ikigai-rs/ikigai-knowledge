@@ -347,9 +347,10 @@ sink   urn:knowledge:graph:source:notes
   document is counted "replaced" even when its file has not changed.
 
   Only `Sink` runs ingest: `Source`, `Exists`, `Delete` and every other verb on that name are
-  refused `Unsupported` before anything is read, and a `Sink` with `content=` or any other
+  refused `Unsupported` before anything is read, and a `Sink` with non-empty `content=` or any other
   argument (ingest declares none) is refused `InvalidArgument`, in words, since ingest reads
-  the source's documents itself. A document whose name, as
+  the source's documents itself. An empty `content` is none, and the HTTP door's own
+  `received`, `client`, `principal`, `content-type` and `as` are ignored. A document whose name, as
   `urn:knowledge:document:source:{s}:id:{id}`, is longer than 512 bytes refuses the ingest in
   words before anything is written: the record's sizing read answers a line of about the name
   and 140 bytes per statement, 20,000 a read, so the bound keeps one answer under 13 MiB,
@@ -364,8 +365,8 @@ sink   urn:knowledge:graph:source:notes
   of its predicate again before it keeps its own range, so a record read in k ranges hashes the
   record about k times. Measured: 21 MiB of record read in 2.08 s (11 queries), 42 MiB in
   5.42 s (16 queries). The number of documents alone does not do this: 2,500 small documents
-  read in 0.30 s and 5,000 in 0.59 s, 6 queries at either count. A statement's key is its subject and the
-  SHA-256 of its whole literal, so two literals that share their opening characters still
+  read in 0.30 s and 5,000 in 0.59 s, 6 queries at either count. A statement's key is its
+  subject and the SHA-256 of its whole literal, so two literals that share their opening characters still
   have two keys. So 5,000 documents of five statements ingest, and so do their removals
   (`tests/ingest_scale.rs`). The order lets the next ingest repair a run stopped at any
   update: the record first names each changed document's old and new statements as pending,

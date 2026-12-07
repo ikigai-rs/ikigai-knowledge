@@ -181,10 +181,13 @@ words, the tests pin those lines exactly, and this file says what has not been t
   missing); a lift with a blank node, or a source past 10000 documents (refused, saying nothing
   was written); no SPARQL engine, lift or store in the kernel (`NotFound` saying what the host
   binds); any verb but `Sink` on the source graph (`Unsupported`, saying only Sink runs
-  ingest); a `Sink` with `content=` (`InvalidArgument` naming `content`, saying ingest takes
-  none); a `Sink` with any other argument (`InvalidArgument` naming it, saying ingest takes no
+  ingest); a `Sink` with non-empty `content=` (`InvalidArgument` naming `content`, saying ingest
+  takes none; an empty one, as the HTTP door always sends, is none, and the door's own
+  `received`, `client`, `principal`, `content-type` and `as` are ignored); a `Sink` with any other
+  argument (`InvalidArgument` naming it, saying ingest takes no
   argument and nothing was read or written); a document name longer than 512 bytes (refused,
-  naming its length and the bound, saying nothing was written); a document name with a comma (`InvalidArgument`, saying a SPARQL engine reads it as
+  naming its length and the bound, saying nothing was written); a document name with a comma
+  (`InvalidArgument`, saying a SPARQL engine reads it as
   two graphs and to rename the document); RDF, a declaration included, past 8 MiB or nesting
   triple terms past 64 (refused, saying it
   was refused, not cut, or refused before any parse).

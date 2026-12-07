@@ -790,6 +790,42 @@ fn a_sink_with_an_undeclared_argument_is_refused_and_writes_nothing() {
     assert!(stored(&h, &record_graph("notes")).is_empty());
 }
 
+/// Review 6, run A: a request built as the HTTP door builds it (empty inline `content`,
+/// `received`, `client`, `principal`, `content-type`) runs ingest; a body with bytes is refused.
+#[test]
+fn a_sink_as_the_http_door_builds_it_runs_ingest() {
+    let h = host("ingest-door");
+    let door = |content: &[u8]| {
+        Request::new(
+            Verb::Sink,
+            Iri::parse(source_graph("notes")).expect("an IRI"),
+        )
+        .with_arg("content", ikigai_core::ArgRef::Inline(content.to_vec()))
+        .with_arg(
+            "received",
+            ikigai_core::ArgRef::Inline(b"2026-12-07T00:00:00Z".to_vec()),
+        )
+        .with_arg(
+            "client",
+            ikigai_core::ArgRef::Inline(b"urn:test:client".to_vec()),
+        )
+        .with_arg(
+            "principal",
+            ikigai_core::ArgRef::Inline(b"urn:test:person".to_vec()),
+        )
+        .with_arg(
+            "content-type",
+            ikigai_core::ArgRef::Inline(b"text/plain".to_vec()),
+        )
+    };
+    issue(&h.kernel, door(b""), &caller(&h, &[])).expect("the door's own names are tolerated");
+    let err = issue(&h.kernel, door(b"x"), &caller(&h, &[])).unwrap_err();
+    assert!(
+        matches!(&err, Error::InvalidArgument { name, .. } if name == "content"),
+        "{err:?}"
+    );
+}
+
 // ------------------------------------------- deep RDF is refused, never parsed (reviews 1, 2)
 
 /// `n` levels of `<<( <urn:x:s> <urn:x:p> … )>>`, the object of one statement.

@@ -35,7 +35,6 @@
 //! measurement behind the choice (`tests/ingest_measure.rs`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use ikigai_core::{
@@ -800,19 +799,33 @@ const RECORD_SIZING_LINES: usize = 20_000;
 /// 16 MiB answer; a longer name refuses the ingest, in words, before anything is written.
 pub(crate) const RECORD_NAME_BYTES: usize = 512;
 
-/// What a record read uses: [`RECORD_SIZING_LINES`] and [`RECORD_PAGE_BYTES`] unless
-/// [`narrow_record_reads`] lowered them.
-static SIZING_LINES: AtomicUsize = AtomicUsize::new(RECORD_SIZING_LINES);
-static PAGE_BYTES: AtomicUsize = AtomicUsize::new(RECORD_PAGE_BYTES);
+/// How much one read of the record takes: the sizing lines a read and the bytes a range. The
+/// endpoint holds them (the defaults above); a unit test builds one with smaller, so the paths
+/// a 5,000-document record takes run on a small one. No global state and no public name.
+#[derive(Clone, Copy)]
+pub(crate) struct ReadLimits {
+    sizing_lines: usize,
+    page_bytes: usize,
+}
 
-/// Read the record in smaller pieces than the defaults, for the whole process: at most `lines`
-/// sizing lines a read and `bytes` a range. Only ever lowers them (each is clamped to between 1
-/// and its default), so no read can grow past the store's bound; a test uses it to run the
-/// paths a 5,000-document record takes without writing one.
-#[doc(hidden)]
-pub fn narrow_record_reads(lines: usize, bytes: usize) {
-    SIZING_LINES.store(lines.clamp(1, RECORD_SIZING_LINES), Ordering::SeqCst);
-    PAGE_BYTES.store(bytes.clamp(1, RECORD_PAGE_BYTES), Ordering::SeqCst);
+impl Default for ReadLimits {
+    fn default() -> Self {
+        ReadLimits {
+            sizing_lines: RECORD_SIZING_LINES,
+            page_bytes: RECORD_PAGE_BYTES,
+        }
+    }
+}
+
+#[cfg(test)]
+impl ReadLimits {
+    /// Smaller limits than the defaults: never larger, so no read can pass the store's bound.
+    pub(crate) fn narrowed(lines: usize, bytes: usize) -> Self {
+        ReadLimits {
+            sizing_lines: lines.clamp(1, RECORD_SIZING_LINES),
+            page_bytes: bytes.clamp(1, RECORD_PAGE_BYTES),
+        }
+    }
 }
 
 /// The record's statements about `alias` at `revision` stating `statements`.
@@ -909,9 +922,16 @@ fn key_range(from: Option<&RecordKey>, to: Option<&RecordKey>, strict_from: bool
 /// fit [`RECORD_PAGE_BYTES`] by the sizes they have, and each range is read once. So the
 /// number of queries follows the bytes the record holds, not how many statements it has, and
 /// every query that filters and sorts the predicate returns a full page.
-async fn read_paged(inv: &Invocation<'_>, graph: &str, predicate: &str) -> Result<Vec<Triple>> {
-    let sizing_lines = SIZING_LINES.load(Ordering::SeqCst);
-    let page_bytes = PAGE_BYTES.load(Ordering::SeqCst);
+async fn read_paged(
+    inv: &Invocation<'_>,
+    graph: &str,
+    predicate: &str,
+    limits: ReadLimits,
+) -> Result<Vec<Triple>> {
+    let ReadLimits {
+        sizing_lines,
+        page_bytes,
+    } = limits;
     let mut sizes: Vec<(RecordKey, usize)> = Vec::new();
     let mut after: Option<RecordKey> = None;
     loop {
@@ -985,15 +1005,16 @@ async fn read_paged(inv: &Invocation<'_>, graph: &str, predicate: &str) -> Resul
 async fn read_record(
     inv: &Invocation<'_>,
     record: &str,
+    limits: ReadLimits,
 ) -> Result<(BTreeMap<String, Recorded>, BTreeSet<String>)> {
     let mut out: BTreeMap<String, Recorded> = BTreeMap::new();
-    let modes = read_paged(inv, record, MODE)
+    let modes = read_paged(inv, record, MODE, limits)
         .await?
         .iter()
         .map(|t| t.to_string())
         .collect();
-    let revisions = read_paged(inv, record, REVISION).await?;
-    let chunks = read_paged(inv, record, STATEMENTS).await?;
+    let revisions = read_paged(inv, record, REVISION, limits).await?;
+    let chunks = read_paged(inv, record, STATEMENTS, limits).await?;
     for t in revisions.iter().chain(&chunks) {
         let (NamedOrBlankNode::NamedNode(s), Term::Literal(l)) = (&t.subject, &t.object) else {
             continue;
@@ -1065,7 +1086,17 @@ async fn send(inv: &Invocation<'_>, graph: &str, update: &str) -> Result<()> {
 }
 
 /// The endpoint at [`INGEST_TEMPLATE`].
-pub(crate) struct IngestEndpoint;
+#[derive(Default)]
+pub(crate) struct IngestEndpoint {
+    limits: ReadLimits,
+}
+
+#[cfg(test)]
+impl IngestEndpoint {
+    pub(crate) fn reading(limits: ReadLimits) -> Self {
+        IngestEndpoint { limits }
+    }
+}
 
 #[async_trait]
 impl Endpoint for IngestEndpoint {
@@ -1081,23 +1112,32 @@ impl Endpoint for IngestEndpoint {
                 ),
             });
         }
-        if inv.request.args.contains_key("content") {
-            return Err(Error::InvalidArgument {
-                name: "content".to_string(),
-                detail: "ingest takes no content: it reads the source's documents itself; \
-                         send the Sink with no content"
-                    .to_string(),
-            });
-        }
-        // Ingest declares no argument: one it was sent is refused, never ignored.
-        if let Some(name) = inv.request.args.keys().next() {
-            return Err(Error::InvalidArgument {
-                name: name.to_string(),
-                detail: format!(
-                    "ingest takes no argument, and was sent `{name}`: nothing was read or \
-                     written; send the Sink with no arguments"
-                ),
-            });
+        // The HTTP door puts `content` on every Sink (empty when the body is) and `received` on
+        // every write, `content-type`, `client` and `principal` when it has them: an empty
+        // `content` is no content, and the door's own names are ignored. Content with bytes
+        // in it, and any other argument, are refused, never ignored.
+        for (name, arg) in &inv.request.args {
+            match name.as_str() {
+                "content" if matches!(arg, ArgRef::Inline(b) if b.is_empty()) => {}
+                "content" => {
+                    return Err(Error::InvalidArgument {
+                        name: "content".to_string(),
+                        detail: "ingest takes no content: it reads the source's documents \
+                                 itself; send the Sink with no content"
+                            .to_string(),
+                    });
+                }
+                "received" | "client" | "principal" | "content-type" | "as" => {}
+                other => {
+                    return Err(Error::InvalidArgument {
+                        name: other.to_string(),
+                        detail: format!(
+                            "ingest takes no argument, and was sent `{other}`: nothing was \
+                             read or written; send the Sink with no arguments"
+                        ),
+                    });
+                }
+            }
         }
         let source = inv
             .bindings
@@ -1145,7 +1185,7 @@ impl Endpoint for IngestEndpoint {
             read_mapping(inv, source, mapping).await?;
         }
         let ids = documents(inv, source, &base, &config.include).await?;
-        let (recorded, recorded_modes) = read_record(inv, &record).await?;
+        let (recorded, recorded_modes) = read_record(inv, &record, self.limits).await?;
         // What each document states now, lifted under the caller's capability.
         let mut now: BTreeMap<String, Current> = BTreeMap::new();
         let mut left_out = 0;
@@ -1346,10 +1386,13 @@ impl Endpoint for IngestEndpoint {
                  documents; statements inserted and deleted; documents left out because their \
                  name holds a comma; and statements left out because their record line is \
                  longer than one update (512 KiB). Refused, before anything is written: any \
-                 verb but Sink (unsupported), a Sink with content or any other argument, a \
-                 caller missing a grant below, a declaration with no knowledge:documentBase, \
-                 more than 10000 documents, a document name longer than 512 bytes, a lift past \
-                 10000 statements or with a blank node. Takes \
+                 verb but Sink (unsupported), a Sink with non-empty content or any argument but \
+                 the HTTP door's own (received, client, principal, content-type, as), an \
+                 invalid source name, a missing or unreadable declaration, a caller missing \
+                 a grant below, a declaration with no knowledge:documentBase, more than \
+                 10000 documents, a document name longer than 512 bytes, a lift past 10000 \
+                 statements or with a blank node, RDF past 8 MiB or nested past the depth \
+                 bound, and a kernel with no store, lift or SPARQL engine bound. Takes \
                  urn:cap:knowledge:read:source:name:{s}, \
                  urn:cap:store:write:graph:<both graphs>, \
                  urn:cap:store:read:graph:<the record>, and what each lift takes.",

@@ -116,6 +116,13 @@ mod passage;
 mod revision;
 mod trail;
 mod verdict;
+
+// The unit tests that need a record read narrower than the defaults (`record_paging_tests`).
+// The tests' shared host names this crate by its own name.
+#[cfg(test)]
+extern crate self as ikigai_knowledge;
+#[cfg(test)]
+mod record_paging_tests;
 pub use document::{document_iri, DOCUMENT_BASE, DOCUMENT_ID, DOCUMENT_PREFIX, DOCUMENT_TEMPLATE};
 pub use draft::{
     draft_iri, ontology_scope, prompt_scope, ALREADY_STATED, DEFAULT_EXTRACTION, DIGEST, DRAFT_ID,
@@ -130,11 +137,11 @@ pub use graph::{
     NEIGHBORHOOD_TEMPLATE, STORE_GRAPH_READ, STORE_GRAPH_READ_PREFIX, TRUNCATED,
 };
 pub use lift::{
-    glob_matches, lift_iri, narrow_record_reads, record_graph, source_graph, INCLUDE,
-    INGEST_DOCUMENTS, INGEST_ID, INGEST_PREFIX, INGEST_TEMPLATE, LIFT, LIFT_ID, LIFT_PREFIX,
-    LIFT_STATEMENTS, LIFT_TEMPLATE, MAPPING, MIRROR, MODE, RDF_BYTES, RDF_DEPTH, READ,
-    RECORD_PREFIX, SEED, SPARQL_CONSTRUCT, STORE_GRAPH_WRITE, STORE_GRAPH_WRITE_PREFIX,
-    STRUCTURE_ID, STRUCTURE_PREFIX, STRUCTURE_TEMPLATE,
+    glob_matches, lift_iri, record_graph, source_graph, INCLUDE, INGEST_DOCUMENTS, INGEST_ID,
+    INGEST_PREFIX, INGEST_TEMPLATE, LIFT, LIFT_ID, LIFT_PREFIX, LIFT_STATEMENTS, LIFT_TEMPLATE,
+    MAPPING, MIRROR, MODE, RDF_BYTES, RDF_DEPTH, READ, RECORD_PREFIX, SEED, SPARQL_CONSTRUCT,
+    STORE_GRAPH_WRITE, STORE_GRAPH_WRITE_PREFIX, STRUCTURE_ID, STRUCTURE_PREFIX,
+    STRUCTURE_TEMPLATE,
 };
 pub use passage::{
     chunk, chunking_scope, passage_iri, CHUNKING_ID, CHUNKING_PREFIX, CHUNKING_READ,
@@ -211,7 +218,7 @@ const TURTLE: &str = "text/turtle";
 /// endpoint reads through (see the crate docs) beside it, never inside it. The name goes on
 /// LAST, since a later `bind` drops it.
 pub fn space() -> EndpointSpace {
-    build(None)
+    build(None, lift::IngestEndpoint::default())
 }
 
 /// The module's space with the host's verdict store: the authority verdicts are kept under.
@@ -221,10 +228,22 @@ pub fn space() -> EndpointSpace {
 /// included) can add a person or forge a verdict. Without a store ([`space`]), a verdict is
 /// unavailable.
 pub fn space_with_verdicts(store: std::sync::Arc<dyn VerdictStore>) -> EndpointSpace {
-    build(Some(store))
+    build(Some(store), lift::IngestEndpoint::default())
 }
 
-fn build(verdicts: Option<std::sync::Arc<dyn VerdictStore>>) -> EndpointSpace {
+/// The space with ingest reading the record in the given smaller pieces (unit tests only).
+#[cfg(test)]
+pub(crate) fn space_reading(lines: usize, bytes: usize) -> EndpointSpace {
+    build(
+        None,
+        lift::IngestEndpoint::reading(lift::ReadLimits::narrowed(lines, bytes)),
+    )
+}
+
+fn build(
+    verdicts: Option<std::sync::Arc<dyn VerdictStore>>,
+    ingest: lift::IngestEndpoint,
+) -> EndpointSpace {
     EndpointSpace::new()
         .bind(
             UriTemplate::parse(SOURCE_TEMPLATE).expect("SOURCE_TEMPLATE is a valid template"),
@@ -261,7 +280,7 @@ fn build(verdicts: Option<std::sync::Arc<dyn VerdictStore>>) -> EndpointSpace {
         )
         .bind(
             UriTemplate::parse(INGEST_TEMPLATE).expect("INGEST_TEMPLATE is a valid template"),
-            lift::IngestEndpoint,
+            ingest,
         )
         .bind(
             UriTemplate::parse(CHUNKING_TEMPLATE).expect("CHUNKING_TEMPLATE is a valid template"),

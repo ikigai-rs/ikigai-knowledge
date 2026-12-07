@@ -1,30 +1,23 @@
 //! The record read's paths that only a record of thousands of documents takes, run on a small
-//! record by lowering its bounds for this test binary (ledger #4800, review 5, run 1). Every
-//! test here lowers them the same way, before anything, through `narrow_record_reads`; other
-//! test binaries are other processes and keep the defaults.
+//! record by building the ingest endpoint with smaller read limits (ledger #4800, review 5,
+//! run 1; review 6, run A). A unit test inside the crate, so no public name lowers a bound.
 //!
 //! The documents are already RDF and the source declares no lift: nothing about any format is
 //! in the crate or in this test.
 
+#[path = "../tests/common/mod.rs"]
 mod common;
 
 use std::sync::Arc;
 
+use crate::{document_iri, record_graph, source_graph, source_scope, STORE_GRAPH_WRITE_PREFIX};
 use common::*;
 use ikigai_core::{Capability, Error, Fallback, Iri, Kernel, Request, Space, Verb};
-use ikigai_knowledge::{
-    document_iri, record_graph, source_graph, source_scope, STORE_GRAPH_WRITE_PREFIX,
-};
 
 const DECLARATION: &str =
     "<> <https://ikigai-rs.dev/ns/knowledge#documentBase> <urn:knowledge:file:path:docs/> .\n";
 const STATEMENTS: &str = "https://ikigai-rs.dev/ns/knowledge#statements";
 const REVISION: &str = "https://ikigai-rs.dev/ns/knowledge#revision";
-
-/// Seven sizing lines a read, and ranges of about one 60 KB statement each.
-fn narrow() {
-    ikigai_knowledge::narrow_record_reads(7, 150_000);
-}
 
 struct Host {
     scratch: Scratch,
@@ -32,13 +25,13 @@ struct Host {
 }
 
 fn host(tag: &str) -> Host {
-    narrow();
     let scratch = Scratch::new(tag);
     scratch.declare("docs", DECLARATION);
     std::fs::create_dir_all(scratch.knowledge().join("docs")).unwrap();
     let store = ikigai_store::DurableStore::in_memory().expect("a store");
     let spaces: Vec<Arc<dyn Space>> = vec![
-        Arc::new(ikigai_knowledge::space()),
+        // Seven sizing lines a read, and ranges of about one 60 KB statement each.
+        Arc::new(crate::space_reading(7, 150_000)),
         Arc::new(mount(&scratch)),
         Arc::new(ikigai_store::space(store)),
     ];
@@ -51,9 +44,8 @@ fn host(tag: &str) -> Host {
 fn put(h: &Host, id: &str, text: &str) {
     std::fs::write(h.scratch.knowledge().join(format!("docs/{id}")), text).unwrap();
     h.kernel
-        .cut(format!("{}docs/{id}", ikigai_knowledge::FILE_PREFIX).as_str());
-    h.kernel
-        .cut(format!("{}docs", ikigai_knowledge::FILE_PREFIX).as_str());
+        .cut(format!("{}docs/{id}", crate::FILE_PREFIX).as_str());
+    h.kernel.cut(format!("{}docs", crate::FILE_PREFIX).as_str());
 }
 
 fn ingest(h: &Host) -> Result<String, Error> {
