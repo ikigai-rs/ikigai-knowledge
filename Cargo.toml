@@ -31,6 +31,10 @@ oxttl = "0.2.5"
 # stack. Default features off: the scans without oxrdfio or transreption, as its docs advise.
 # ⚠ `"0.7.0"` is `<0.8.0`.
 ikigai-rdf = { version = "0.7.0", default-features = false }
+# A source's `knowledge:include` globs, matched in time linear in the path (ripgrep's glob
+# crate, on regex-automata, which oxigraph's regex already links). Default features off: no
+# `log`. ⚠ `"0.4.16"` is `<0.5.0`.
+globset = { version = "0.4.16", default-features = false }
 
 # oxrdf draws on `rand` for blank-node ids; on wasm32-unknown-unknown its entropy comes from
 # the JS host (ikigai-inquiry and ikigai-rdf do the same). This crate never mints a blank node.

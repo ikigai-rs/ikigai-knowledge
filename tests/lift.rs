@@ -179,6 +179,11 @@ fn host_uncached(tag: &str) -> Host {
 }
 
 fn host_opts(tag: &str, mapping: &str, cacheable: bool) -> Host {
+    host_sparql(tag, mapping, cacheable, ikigai_sparql::space())
+}
+
+/// A host whose SPARQL engine is `sparql`, so a test can give it smaller answer bounds.
+fn host_sparql(tag: &str, mapping: &str, cacheable: bool, sparql: EndpointSpace) -> Host {
     let scratch = Scratch::new(tag);
     scratch.declare("notes", DECLARATION);
     write(&scratch, "notes/a.txt", "Alpha one.\n\nAlpha two.\n");
@@ -215,7 +220,7 @@ fn host_opts(tag: &str, mapping: &str, cacheable: bool) -> Host {
             calls: calls.clone(),
             fail_at: fail_at.clone(),
         }),
-        Arc::new(ikigai_sparql::space()),
+        Arc::new(sparql),
         Arc::new(stubs),
     ];
     let kernel = Kernel::new(Arc::new(Fallback::new(spaces)));
@@ -385,9 +390,63 @@ fn a_mappings_output_past_the_cap_is_refused_in_words() {
     let err = lift(&h, "a.txt", &caller(&h, &[])).unwrap_err();
     let message = err.to_string();
     assert!(
-        message.contains("more than 10000 statements") && message.contains("refused, not cut"),
+        message.contains("statements of")
+            && message.contains("more than the 10000")
+            && message.contains("refused, not cut"),
         "{message}"
     );
+}
+
+/// Review 10, Run 3 item 3: the structure has a cap of its own, said in its own words, so a
+/// mapping that answers one statement over a structure past the cap is not told to narrow.
+#[test]
+fn a_structure_past_its_cap_is_refused_in_its_own_words_whatever_the_mapping_makes() {
+    let h = host_with(
+        "lift-structure-cap",
+        "CONSTRUCT { <urn:x:a> <urn:x:p> \"one\" } WHERE { }",
+    );
+    // 10,001 lines: the stub lift answers three statements a line, one shared.
+    let long: String = (0..10_001).map(|n| format!("line {n}\n")).collect();
+    write(&h.scratch, "notes/long.txt", &long);
+    let message = lift(&h, "long.txt", &caller(&h, &[]))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("the structure of")
+            && message.contains("before any mapping")
+            && message.contains("refused, not cut")
+            && !message.contains("narrow the mapping"),
+        "{message}"
+    );
+    // The same mapping over a short document answers its one statement.
+    let short = lift(&h, "b.txt", &caller(&h, &[])).unwrap();
+    assert_eq!(short, "<urn:x:a> <urn:x:p> \"one\" .\n");
+}
+
+/// Review 10, Run 3 item 3: an engine that refuses a mapping's answer for its BYTES is never
+/// reported as a statement count.
+#[test]
+fn a_mappings_answer_refused_for_its_bytes_is_not_called_a_statement_count() {
+    let bound = ikigai_sparql::budget::AnswerBound::new(100_000, 2_048).unwrap();
+    let sparql = ikigai_sparql::space_with_bounds(std::time::Duration::from_secs(30), bound);
+    // A handful of statements, each with a long literal: past 2 KiB, far under 10,000.
+    let mapping = "CONSTRUCT { ?b <urn:test:n> ?long } WHERE { ?b <urn:test:line> ?l . \
+                   BIND(CONCAT(?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, \
+                   ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, \
+                   ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, \
+                   ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, \
+                   ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, \
+                   ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, \
+                   ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, \
+                   ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, \
+                   ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, \
+                   ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l, ?l) \
+                   AS ?long) }";
+    let h = host_sparql("lift-byte-cap", mapping, true, sparql);
+    let err = lift(&h, "a.txt", &caller(&h, &[])).unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("bytes"), "{message}");
+    assert!(!message.contains("statements"), "{message}");
 }
 
 // --------------------------------------------------------------------------- passages
@@ -620,7 +679,10 @@ fn a_declaration_from_each_released_version_reads_as_before() {
         ("0.1.0", include_str!("fixtures/upgrade/0.1.0.ttl")),
         ("0.1.1", include_str!("fixtures/upgrade/0.1.1.ttl")),
         ("0.1.2", include_str!("fixtures/upgrade/0.1.2.ttl")),
-        ("main-0.1.2", include_str!("fixtures/upgrade/documents.ttl")),
+        (
+            "0.1.2 documents",
+            include_str!("fixtures/upgrade/documents.ttl"),
+        ),
     ];
     let expected = [
         "source v: 2 statements\n<urn:knowledge:source:name:v>\n  \
@@ -1682,4 +1744,147 @@ fn removals_run_for_a_caller_without_the_lifts_grant_because_nothing_is_lifted()
         "{answer}"
     );
     assert!(stored(&h, &source_graph("notes")).is_empty());
+}
+
+// ------------------------------------------------------------- review 10, Run 3
+
+/// Run 3 item 4: a file 32 directories below the base is ingested; one 33 deep is never left
+/// out in silence: the ingest is refused, in words, with nothing written.
+#[test]
+fn a_directory_past_the_walks_depth_refuses_the_ingest_in_words() {
+    let h = host("lift-walk-depth");
+    let cap = caller(&h, &[]);
+    let at_32 = "d/".repeat(32);
+    write(&h.scratch, &format!("notes/{at_32}deep.txt"), "Deep.\n");
+    let first = ingest(&h, &cap).unwrap();
+    assert!(first.contains("ingest notes: 4 documents"), "{first}");
+    let graph = stored(&h, &source_graph("notes"));
+    assert!(described(&graph, "Deep."), "{graph:?}");
+    let at_33 = "d/".repeat(33);
+    write(&h.scratch, &format!("notes/{at_33}deeper.txt"), "Deeper.\n");
+    edit(&h, "notes/b.txt", "Beta changed.\n");
+    let message = ingest(&h, &cap).unwrap_err().to_string();
+    assert!(
+        message.contains("is 33 directories below its base, more than the 32 ingest walks")
+            && message.contains("nothing was written"),
+        "{message}"
+    );
+    assert_eq!(
+        stored(&h, &source_graph("notes")),
+        graph,
+        "nothing was written"
+    );
+}
+
+/// Run 3 item 5: a glob that a backtracking matcher takes exponential time over (16 `a*` and
+/// a `b`, against 32 `a`) is answered at once.
+#[test]
+fn a_glob_with_many_stars_matches_in_linear_time() {
+    let glob = format!("{}b", "a*".repeat(16));
+    let path = "a".repeat(32);
+    let started = std::time::Instant::now();
+    assert!(!ikigai_knowledge::glob_matches(&glob, &path));
+    assert!(ikigai_knowledge::glob_matches(&glob, &format!("{path}b")));
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+}
+
+/// Run 3 item 5: a glob the parser refuses is refused with the declaration, naming the term.
+#[test]
+fn a_declaration_with_a_glob_that_does_not_parse_is_refused_in_words() {
+    let h = host("lift-bad-glob");
+    h.scratch
+        .declare("notes", &DECLARATION.replace("\"**/*.txt\"", "\"[a.txt\""));
+    let message = ingest(&h, &caller(&h, &[])).unwrap_err().to_string();
+    assert!(
+        message.contains(
+            "<https://ikigai-rs.dev/ns/knowledge#include> as \"[a.txt\", which is not a glob"
+        ),
+        "{message}"
+    );
+}
+
+/// Run 3 item 6: a declaration with no `knowledge:mode` is `Read`, in the answer and the record.
+#[test]
+fn a_declaration_with_no_mode_is_read() {
+    let h = host("lift-no-mode");
+    h.scratch.declare(
+        "notes",
+        &DECLARATION.replace(" ;\n   knowledge:mode knowledge:Mirror .", " ."),
+    );
+    let answer = ingest(&h, &caller(&h, &[])).unwrap();
+    assert!(
+        answer.lines().next().unwrap().ends_with(", mode Read"),
+        "{answer}"
+    );
+    let record = stored(&h, &record_graph("notes"));
+    assert!(
+        record.iter().any(|l| l.ends_with(
+            "<https://ikigai-rs.dev/ns/knowledge#mode> <https://ikigai-rs.dev/ns/knowledge#Read> ."
+        )),
+        "{record:?}"
+    );
+}
+
+/// Run 3 item 6: a lift with a blank node refuses the ingest, in words, with nothing written.
+#[test]
+fn a_lift_with_a_blank_node_refuses_the_ingest_and_writes_nothing() {
+    let h = host_with(
+        "lift-blank",
+        "CONSTRUCT { ?b <urn:test:says> [ <urn:test:line> ?l ] } WHERE { ?b <urn:test:line> ?l }",
+    );
+    let message = ingest(&h, &caller(&h, &[])).unwrap_err().to_string();
+    assert!(
+        message.contains("has a blank node") && message.contains("nothing was written"),
+        "{message}"
+    );
+    assert!(stored(&h, &source_graph("notes")).is_empty());
+    assert!(stored(&h, &record_graph("notes")).is_empty());
+}
+
+/// Run 3 item 6: a block whose range ends past the document's last character is no passage.
+#[test]
+fn a_block_past_the_documents_length_is_no_passage() {
+    let h = host_with(
+        "lift-block-range",
+        "PREFIX oa: <http://www.w3.org/ns/oa#>
+         CONSTRUCT { ?b oa:start ?s ; oa:end ?e . <urn:x:far> oa:start 12 ; oa:end 23 . }
+         WHERE { ?b <urn:test:line> ?l ; oa:start ?s ; oa:end ?e . }",
+    );
+    write(
+        &h.scratch,
+        "chunking/prose.ttl",
+        "<> <https://ikigai-rs.dev/ns/knowledge#maxCharacters> 1000 .\n",
+    );
+    // a.txt is 23 characters with its last newline: 0-10 and 12-22 are its lines, and a
+    // block 12-23 is in range; one 12-24 is not.
+    edit(&h, "notes/a.txt", "Alpha one.\n\nAlpha two.");
+    let alias = document_iri("notes", "a.txt");
+    let list = |h: &Host| {
+        issue(
+            &h.kernel,
+            request(
+                Verb::Source,
+                &format!("{CHUNK_PREFIX}{alias}:chunking:prose"),
+                &[],
+            ),
+            &caller(h, &[]),
+        )
+        .map(|r| text(&r))
+        .unwrap()
+    };
+    // 22 characters: the block 12-23 ends one past the last.
+    let passages = list(&h);
+    assert_eq!(
+        passages,
+        format!(
+            "{}\n{}\n",
+            ikigai_knowledge::passage_iri(&alias, 0, 10),
+            ikigai_knowledge::passage_iri(&alias, 12, 22)
+        ),
+        "{passages}"
+    );
+    // One character more and the block is in range: the check is the length, no other.
+    edit(&h, "notes/a.txt", "Alpha one.\n\nAlpha two.!");
+    assert!(list(&h).contains(&ikigai_knowledge::passage_iri(&alias, 12, 23)));
 }

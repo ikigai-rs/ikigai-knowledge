@@ -263,30 +263,35 @@ a format: the lift is a resource the host binds, the mapping a query a person wr
 # <config home>/knowledge/source/notes.ttl
 @prefix knowledge: <https://ikigai-rs.dev/ns/knowledge#> .
 <> knowledge:documentBase <urn:knowledge:file:path:notes/> ;
-   knowledge:lift <urn:markdown:lift> ;                             # answers RDF, given src=
+   knowledge:lift <urn:example:lift> ;                              # answers RDF, given src=
    knowledge:mapping <urn:knowledge:file:path:mapping/notes.rq> ;   # a SPARQL CONSTRUCT
-   knowledge:include "**/*.md" ;                                    # a glob over the base
+   knowledge:include "**/*.txt" ;                                   # a glob over the base
    knowledge:mode knowledge:Mirror .                                # Mirror, Seed or Read
 ```
 
 ```text
-source urn:knowledge:lift:document:urn:knowledge:document:source:notes:id:2026/12/06.md
-source urn:knowledge:structure:document:urn:knowledge:document:source:notes:id:2026/12/06.md
+source urn:knowledge:lift:document:urn:knowledge:document:source:notes:id:2026/12/06.txt
+source urn:knowledge:structure:document:urn:knowledge:document:source:notes:id:2026/12/06.txt
 sink   urn:knowledge:graph:source:notes
 ```
 
 - **Terms.** `knowledge:lift` is the IRI of a resource that answers a document's structure as
   RDF (Turtle, N-Triples, N-Quads or TriG), given `src=` the document's IRI.
   `knowledge:mapping` is the IRI of a resource whose text is a SPARQL CONSTRUCT.
-  `knowledge:include` is a glob over the paths under the base (`*` and `?` within one
-  segment, a `**` segment across any number); several may be stated, and none means every
-  document. `knowledge:mode` is `knowledge:Mirror`, `knowledge:Seed` or `knowledge:Read`;
+  `knowledge:include` is a glob over the paths under the base, as the `globset` crate reads
+  it with `/` a literal separator: `*`, `?` and `[abc]` (or `[!abc]`) stay within one
+  segment, `**` as a whole segment matches any number of segments (none included), `{a,b}`
+  is either, and `\` escapes the character after it. A match takes time linear in the path,
+  whatever the pattern. A glob it cannot parse (an unclosed `[`, say) is refused, naming the
+  declaration and the term. Several may be stated, and none means every document. `knowledge:mode`
+  is `knowledge:Mirror`, `knowledge:Seed` or `knowledge:Read`;
   absent means `Read`. Each but `include` is stated at most once, as an IRI; otherwise the
   declaration is refused naming its file and the term. **A declaration with none of them
   behaves exactly as before**: the declaration's faces, the document alias and its passages
   are unchanged (`tests/lift.rs`
   `a_declaration_from_each_released_version_reads_as_before` holds a declaration as 0.1.0,
-  0.1.1 and 0.1.2 wrote it, and one with `documentBase` only, to that).
+  0.1.1 and 0.1.2 wrote it, and a source of documents as 0.1.2 wrote it, with
+  `documentBase` only, to that).
 - **Structure.** `urn:knowledge:structure:document:{d}` is the lift's own answer for the
   source's document `{d}`: the lift issued with `src={d}`. With no lift declared, a document
   that is already RDF is its own structure, and any other is `NotFound`, saying the source
@@ -298,9 +303,15 @@ sink   urn:knowledge:graph:source:notes
 - **Every sub-request is the caller's.** The mapping is read, then the lift issued, both under
   the CALLER's capability, so a caller without the mapping's scope, or the lift's, is refused
   with `Denied` before the document is read (`tests/lift.rs` shows the stub lift never ran).
-- **Bounds.** A document's lift, after its mapping, holds at most 10,000 statements
-  (`LIFT_STATEMENTS`); past that it is refused, saying it was refused, not cut, and to narrow
-  the mapping. Every RDF answer this crate parses (a lift's, the mapping's, or a document that
+- **Bounds.** Two statement caps, each refused in its own sentence, saying it was refused,
+  not cut. A document's structure, what its lift answers before any mapping, holds at most
+  10,000 statements; past that the sentence names the structure and says to have the lift
+  answer less or split the document, whatever the mapping would make of it. A document's
+  lift, after its mapping, holds at most 10,000 statements (`LIFT_STATEMENTS`); past that
+  the sentence names the mapping and the count and says to narrow the mapping. The SPARQL
+  engine is asked for at most 8 MiB of answer; when it refuses (for its rows or its bytes),
+  its own sentence is passed on as it is, so a byte refusal is never called a count. Every RDF
+  answer this crate parses (a lift's, the mapping's, or a document that
   is already RDF), and every source declaration, is at most 8 MiB (`RDF_BYTES`) and nests
   RDF 1.2 triple terms (`<<( … )>>`, `<< … >>`) at most 64 deep, counted once per `<<`
   (`RDF_DEPTH`, ikigai-rdf's `MAX_TURTLE_NESTING`, the same number as ikigai-store's SPARQL
@@ -390,17 +401,20 @@ sink   urn:knowledge:graph:source:notes
   5.42 s (16 queries). The number of documents alone does not do this: 2,500 small documents
   read in 0.30 s and 5,000 in 0.59 s, 6 queries at either count. A statement's key is its
   subject and the SHA-256 of its whole literal, so two literals that share their opening
-  characters still have two keys. So 5,000 documents of five statements ingest, and so do their removals
-  (`tests/ingest_scale.rs`). The order lets the next ingest repair a run stopped at any
+  characters still have two keys. So 5,000 documents of five statements ingest, and so do their
+  removals (`tests/ingest_scale.rs`). The order lets the next ingest repair a run stopped at any
   update: the record first names each changed document's old and new statements as pending,
   then the documents' graph is written, then the record settles each document at its revision
   and forgets each document that is gone. A stopped run never leaves a statement in the graph
   that the record does not name, and a pending document is redone whole by the next ingest
   (the test stops a run at every one of its updates, then runs clean). **Ingest never
-  writes a file**: `mode` is recorded (on the source's own IRI in the record) and answered here, and enforced by whatever writes. A
-  lift with a blank node (which no later ingest could remove exactly), a base that does not
-  end in `/`, or more than 10,000 documents (`INGEST_DOCUMENTS`) is refused with nothing
-  written. To read the source's graph in a corpus, name it as a part of the source:
+  writes a file**: `mode` is recorded (on the source's own IRI in the record) and answered
+  here, and enforced by whatever writes. A lift with a blank node (which no later ingest could
+  remove exactly), a base that does not
+  end in `/`, more than 10,000 documents (`INGEST_DOCUMENTS`), or a directory more than 32
+  below the base (ingest walks no deeper, and never leaves a deeper file out in silence) is
+  refused with nothing written. To read the source's graph in a corpus, name it as a part of the
+  source:
   `<> dcterms:hasPart <urn:knowledge:graph:source:notes>`.
 - **Authority.** The lift and the structure take `urn:cap:knowledge:read:source:name:{s}`,
   refused before anything is read, and whatever the lift, the mapping and the document take.
@@ -408,11 +422,18 @@ sink   urn:knowledge:graph:source:notes
   `urn:cap:store:write:graph:<urn:knowledge:record:source:{s}>` and
   `urn:cap:store:read:graph:<urn:knowledge:record:source:{s}>`, each checked before anything
   is read and every one missing named in the `Denied`.
-- **Golden threads.** The lift and the structure are cacheable and hang from what they read:
-  the declaration, the document, the lift's answer and the mapping. A changed document
-  re-lifts only itself; a changed mapping re-lifts every document of the source. Ingest is a
-  write and is never cached; a second ingest over unchanged files is served its lifts from the
-  cache.
+  **The record graph's read token reads the whole source**: the record holds every document's
+  statements again, as text, so a caller granted
+  `urn:cap:store:read:graph:<urn:knowledge:record:source:{s}>` reads every statement of every
+  document of the source, as much as the source graph's own read token gives. Grant it only
+  to whoever may read the whole source.
+- **Dependencies.** The lift and the structure are cacheable, and the kernel records what
+  each read as its dependencies: the declaration, the document, the lift's answer and the
+  mapping. A cut of a changed document drops only that document's cached lift; a cut of a
+  changed mapping drops the lift of every document of the source. (No golden thread is
+  declared here: a golden thread is a name someone declares, and these are only the
+  dependencies the kernel records.) Ingest is a write and is never cached; a second ingest
+  over unchanged files lifts nothing (see below).
 - **Vocabulary.** `knowledge:lift`, `knowledge:mapping`, `knowledge:include`,
   `knowledge:mode`, `knowledge:Mirror`, `knowledge:Seed` and `knowledge:Read` are defined in
   [`src/vocabulary.ttl`](src/vocabulary.ttl); the record uses `knowledge:revision` and

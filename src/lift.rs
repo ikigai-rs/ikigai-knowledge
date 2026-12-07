@@ -5,9 +5,9 @@
 //!
 //! ```turtle
 //! <> knowledge:documentBase <urn:knowledge:file:path:notes/> ;
-//!    knowledge:lift <urn:markdown:lift> ;                    # answers RDF, given src=
+//!    knowledge:lift <urn:example:lift> ;                     # answers RDF, given src=
 //!    knowledge:mapping <urn:knowledge:file:path:mapping/notes.rq> ;  # a SPARQL CONSTRUCT
-//!    knowledge:include "**/*.md" ;                           # a glob over the base
+//!    knowledge:include "**/*.txt" ;                          # a glob over the base
 //!    knowledge:mode knowledge:Mirror .                       # Mirror, Seed or Read
 //! ```
 //!
@@ -101,6 +101,9 @@ pub const STORE_GRAPH_WRITE: &str = "urn:cap:store:write:graph:*";
 /// The most statements one document's lift answers, after its mapping: past it, the lift is
 /// refused, never cut.
 pub const LIFT_STATEMENTS: usize = 10_000;
+/// The most statements one document's structure (its lift's answer, before any mapping) may
+/// have: refused past it, in words of its own, before a mapping runs over it.
+const STRUCTURE_STATEMENTS: usize = 10_000;
 /// The most documents one ingest takes: past it, ingest is refused before anything is written.
 pub const INGEST_DOCUMENTS: usize = 10_000;
 
@@ -114,7 +117,7 @@ const TURTLE: &str = "text/turtle";
 const NTRIPLES: &str = "application/n-triples";
 const NQUADS: &str = "application/n-quads";
 const TRIG: &str = "application/trig";
-/// How deep ingest walks the directories under a base.
+/// How many directories below a base ingest walks; a deeper one refuses the ingest.
 const WALK_DEPTH: usize = 32;
 
 /// The name of the store graph ingest writes the source `source`'s documents to.
@@ -145,53 +148,58 @@ pub fn record_graph(source: &str) -> String {
 ///
 /// ```
 /// assert_eq!(
-///     ikigai_knowledge::lift_iri("urn:knowledge:document:source:docs:id:a.md"),
-///     "urn:knowledge:lift:document:urn:knowledge:document:source:docs:id:a.md"
+///     ikigai_knowledge::lift_iri("urn:knowledge:document:source:docs:id:a.txt"),
+///     "urn:knowledge:lift:document:urn:knowledge:document:source:docs:id:a.txt"
 /// );
 /// ```
 pub fn lift_iri(document: &str) -> String {
     format!("{LIFT_PREFIX}{document}")
 }
 
-/// Whether `glob` matches the relative path `path`: `*` and `?` stay within one segment,
-/// and a `**` segment matches any number of segments, none included.
+/// Whether `glob` matches the relative path `path`, as [`globset`] reads it with
+/// `literal_separator`: `*`, `?` and `[...]` stay within one segment, `**` matches any number
+/// of segments, none included, `{a,b}` is either, and `\\` escapes. A glob [`globset`]
+/// refuses matches nothing (a declaration stating one is refused when it is read). The match
+/// takes time linear in the path, whatever the pattern.
 ///
 /// ```
 /// use ikigai_knowledge::glob_matches;
-/// assert!(glob_matches("**/*.md", "a.md"));
-/// assert!(glob_matches("**/*.md", "guide/intro.md"));
-/// assert!(!glob_matches("*.md", "guide/intro.md"));
+/// assert!(glob_matches("**/*.txt", "a.txt"));
+/// assert!(glob_matches("**/*.txt", "guide/intro.txt"));
+/// assert!(!glob_matches("*.txt", "guide/intro.txt"));
 /// assert!(glob_matches("guide/?.ttl", "guide/a.ttl"));
-/// assert!(!glob_matches("**/*.md", "a.ttl"));
+/// assert!(!glob_matches("**/*.txt", "a.ttl"));
 /// ```
 pub fn glob_matches(glob: &str, path: &str) -> bool {
-    let pattern: Vec<&str> = glob.split('/').collect();
-    let segments: Vec<&str> = path.split('/').collect();
-    segments_match(&pattern, &segments)
+    parse_glob(glob).is_ok_and(|g| g.compile_matcher().is_match(path))
 }
 
-fn segments_match(pattern: &[&str], path: &[&str]) -> bool {
-    match pattern.split_first() {
-        None => path.is_empty(),
-        Some((&"**", rest)) => (0..=path.len()).any(|skip| segments_match(rest, &path[skip..])),
-        Some((first, rest)) => match path.split_first() {
-            Some((segment, tail)) => {
-                let p: Vec<char> = first.chars().collect();
-                let s: Vec<char> = segment.chars().collect();
-                segment_matches(&p, &s) && segments_match(rest, tail)
-            }
-            None => false,
-        },
-    }
+/// `glob` as [`glob_matches`] reads it, or the sentence its parser refused it with.
+fn parse_glob(glob: &str) -> std::result::Result<globset::Glob, String> {
+    globset::GlobBuilder::new(glob)
+        .literal_separator(true)
+        .backslash_escape(true)
+        .build()
+        .map_err(|e| e.to_string())
 }
 
-fn segment_matches(p: &[char], s: &[char]) -> bool {
-    match p.split_first() {
-        None => s.is_empty(),
-        Some(('*', rest)) => (0..=s.len()).any(|skip| segment_matches(rest, &s[skip..])),
-        Some(('?', rest)) => !s.is_empty() && segment_matches(rest, &s[1..]),
-        Some((c, rest)) => s.first() == Some(c) && segment_matches(rest, &s[1..]),
+/// The globs of `include`, compiled once: `None` when there are none, which takes everything.
+fn include_set(source: &str, include: &[String]) -> Result<Option<globset::GlobSet>> {
+    if include.is_empty() {
+        return Ok(None);
     }
+    let mut set = globset::GlobSetBuilder::new();
+    for glob in include {
+        let parsed = parse_glob(glob).map_err(|e| {
+            Error::Endpoint(format!(
+                "source `{source}`: its knowledge:include \"{glob}\" is not a glob: {e}"
+            ))
+        })?;
+        set.add(parsed);
+    }
+    set.build()
+        .map(Some)
+        .map_err(|e| Error::Endpoint(format!("source `{source}`: its knowledge:include: {e}")))
 }
 
 /// What a source declaration says about its documents.
@@ -234,7 +242,7 @@ pub(crate) async fn read_config(inv: &Invocation<'_>, name: &str) -> Result<Sour
         Error::Endpoint(format!(
             "{what}: {path} states <{term}> {how}; state it at most once, as {}",
             match term {
-                INCLUDE => "a string such as \"**/*.md\"",
+                INCLUDE => "a string such as \"**/*.txt\"",
                 MODE => "knowledge:Mirror, knowledge:Seed or knowledge:Read",
                 _ => "an IRI",
             }
@@ -260,7 +268,14 @@ pub(crate) async fn read_config(inv: &Invocation<'_>, name: &str) -> Result<Sour
     for object in stated(INCLUDE) {
         match object {
             Term::Literal(l) if !l.value().trim().is_empty() && !l.value().contains('\n') => {
-                include.push(l.value().trim().to_string())
+                let glob = l.value().trim();
+                if let Err(e) = parse_glob(glob) {
+                    return Err(refuse(
+                        INCLUDE,
+                        &format!("as \"{glob}\", which is not a glob ({e})"),
+                    ));
+                }
+                include.push(glob.to_string())
             }
             _ => return Err(refuse(INCLUDE, "with a value that is not a one-line glob")),
         }
@@ -408,13 +423,29 @@ pub(crate) fn rdf_bounded(bytes: &[u8], what: &str) -> Result<()> {
     Ok(())
 }
 
-/// Refuse a graph past [`LIFT_STATEMENTS`], in words.
-fn bounded(document: &str, triples: &[Triple]) -> Result<()> {
+/// Refuse a mapping's answer past [`LIFT_STATEMENTS`], in words: the cap on a lift's OUTPUT.
+fn bounded(document: &str, mapping: &str, triples: &[Triple]) -> Result<()> {
     if triples.len() > LIFT_STATEMENTS {
         return Err(Error::Endpoint(format!(
-            "the lift of `{document}` has more than {LIFT_STATEMENTS} statements, the most one \
-             document may have: it was refused, not cut; narrow the mapping or split the \
-             document"
+            "the mapping <{mapping}> makes {} statements of `{document}`, more than the \
+             {LIFT_STATEMENTS} one document's lift may have: it was refused, not cut; narrow \
+             the mapping or split the document",
+            triples.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a structure past [`STRUCTURE_STATEMENTS`], in words: the cap on what a lift
+/// ANSWERS, before any mapping, so a mapping never runs over more than this.
+fn structure_bounded(document: &str, triples: &[Triple]) -> Result<()> {
+    if triples.len() > STRUCTURE_STATEMENTS {
+        return Err(Error::Endpoint(format!(
+            "the structure of `{document}` (what its lift answers, before any mapping) has {} \
+             statements, more than the {STRUCTURE_STATEMENTS} this crate reads of one \
+             document: it was refused, not cut; have the lift answer less or split the \
+             document",
+            triples.len()
         )));
     }
     Ok(())
@@ -517,7 +548,7 @@ pub(crate) async fn lift_of(
     })?;
     let Some(mapping) = &config.mapping else {
         let triples = structure(inv, document, source, config).await?;
-        bounded(document, &triples)?;
+        structure_bounded(document, &triples)?;
         return Ok(triples);
     };
     // The mapping first, then the structure: a caller who may not read either is refused
@@ -530,9 +561,13 @@ pub(crate) async fn lift_of(
             ArgRef::Inline(format!("{STRUCTURE_PREFIX}{document}").into_bytes()),
         )
         .with_arg("as", ArgRef::Inline(NTRIPLES.as_bytes().to_vec()))
+        // The engine stops at the bytes this crate would parse, and refuses in its own words,
+        // which say whether rows or bytes were past its bound. That refusal is passed on as it
+        // is; the statement cap below is counted here, so its sentence is only ever said of a
+        // count.
         .with_arg(
-            "max_rows",
-            ArgRef::Inline(LIFT_STATEMENTS.to_string().into_bytes()),
+            "max_bytes",
+            ArgRef::Inline(RDF_BYTES.to_string().into_bytes()),
         );
     let repr = match inv.issue(request).await {
         Ok(repr) => repr,
@@ -540,13 +575,6 @@ pub(crate) async fn lift_of(
             return Err(Error::NotFound(format!(
                 "the source `{source}` declares a mapping, and nothing answers \
                  {SPARQL_CONSTRUCT} in this kernel to run it; a host binds ikigai-sparql there"
-            )))
-        }
-        Err(Error::InvalidArgument { name, detail }) if detail.contains("exceeds") => {
-            return Err(Error::Endpoint(format!(
-                "the mapping <{mapping}> makes more than {LIFT_STATEMENTS} statements of \
-                 `{document}`, the most one document may have: it was refused, not cut \
-                 ({name}: {detail})"
             )))
         }
         Err(e) => return Err(e),
@@ -557,7 +585,7 @@ pub(crate) async fn lift_of(
         document,
         &format!("the mapping <{mapping}> over `{document}`"),
     )?;
-    bounded(document, &triples)?;
+    bounded(document, mapping, &triples)?;
     Ok(triples)
 }
 
@@ -601,7 +629,7 @@ impl Endpoint for StructureEndpoint {
         let (document, source, _) = alias_arg(inv)?;
         let config = read_config(inv, source).await?;
         let triples = structure(inv, document, source, &config).await?;
-        bounded(document, &triples)?;
+        structure_bounded(document, &triples)?;
         write_graph(triples, NTRIPLES)
     }
 
@@ -653,7 +681,8 @@ impl Endpoint for LiftEndpoint {
                  applied, a SPARQL CONSTRUCT run by urn:sparql:construct. Every sub-request is \
                  yours: without the lift's or the mapping's scope you are refused before the \
                  document is read. A document that is not RDF, of a source that declares no \
-                 lift, is not-found. At most 10000 statements, refused past that. Takes \
+                 lift, is not-found. The structure and the mapped answer each at most 10000 \
+                 statements, each refused past that in its own sentence. Takes \
                  urn:cap:knowledge:read:source:name:{s}. text/turtle by default, \
                  as=application/n-triples. Cached under the document's and the mapping's \
                  threads.",
@@ -690,6 +719,7 @@ async fn documents(
              directory to ingest; end it with `/`"
         )));
     };
+    let include = include_set(source, include)?;
     let mut found = Vec::new();
     let mut pending: Vec<(String, String, usize)> = vec![(String::new(), String::new(), 0)];
     while let Some((prefix, encoded_prefix, depth)) = pending.pop() {
@@ -740,12 +770,20 @@ async fn documents(
                 .with_arg("as", ArgRef::Inline(b"text/uri-list".to_vec()));
             let directory = inv.issue(probe).await.is_ok();
             if directory {
-                if depth + 1 < WALK_DEPTH {
-                    pending.push((format!("{id}/"), format!("{encoded_id}/"), depth + 1));
+                // Past the walk's depth nothing is left out in silence: the ingest is refused.
+                if depth + 1 > WALK_DEPTH {
+                    return Err(Error::Endpoint(format!(
+                        "the directory `{id}/` of the source `{source}` is {} directories \
+                         below its base, more than the {} ingest walks: nothing was written; \
+                         move its files nearer the base",
+                        depth + 1,
+                        WALK_DEPTH
+                    )));
                 }
+                pending.push((format!("{id}/"), format!("{encoded_id}/"), depth + 1));
                 continue;
             }
-            let taken = include.is_empty() || include.iter().any(|g| glob_matches(g, &id));
+            let taken = include.as_ref().is_none_or(|set| set.is_match(&id));
             if taken && split_alias(&document_iri(source, &encoded_id)).is_some() {
                 found.push((id, encoded_id));
                 if found.len() > INGEST_DOCUMENTS {
@@ -1492,8 +1530,9 @@ impl Endpoint for IngestEndpoint {
                  the HTTP door's own (received, client, principal, content-type, as), an \
                  invalid source name, a missing or unreadable declaration, a caller missing \
                  a grant below, a declaration with no knowledge:documentBase or one not ending in `/`, a directory whose two listings differ in length or name a child with no last segment, more than \
-                 10000 documents, a document name longer than 512 bytes, a lift past 10000 \
-                 statements or with a blank node, RDF past 8 MiB or nested past the depth \
+                 10000 documents, a directory more than 32 below the base, a document name longer \
+                 than 512 bytes, a structure or a lift past 10000 statements or with a blank \
+                 node, RDF past 8 MiB or nested past the depth \
                  bound, and a kernel with no store, lift or SPARQL engine bound. Takes \
                  urn:cap:knowledge:read:source:name:{s}, \
                  urn:cap:store:write:graph:<both graphs>, \

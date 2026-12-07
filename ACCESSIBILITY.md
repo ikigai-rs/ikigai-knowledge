@@ -174,12 +174,18 @@ words, the tests pin those lines exactly, and this file says what has not been t
 - **Their refusals**: a document that is not a source's (`InvalidArgument` naming `d`); a
   document of a source that declares no lift and is not RDF (`NotFound` saying the source
   declares no lift and naming the type it is served as); a lift or mapping the caller may not
-  use (`Denied`, from the kernel, before the document is read); a mapping whose output passes
-  10000 statements (refused, saying it was refused, not cut, and to narrow the mapping); a
-  declaration that states a new term twice or with the wrong kind of value (refused naming the
-  file and the term); a caller without a grant ingest takes (`Denied` naming every scope
-  missing); a lift with a blank node, or a source past 10000 documents (refused, saying nothing
-  was written); no SPARQL engine, lift or store in the kernel (`NotFound` saying what the host
+  use (`Denied`, from the kernel, before the document is read); a structure (the lift's
+  answer, before any mapping) past 10000 statements (refused, naming the structure and its
+  count, saying it was refused, not cut, and to have the lift answer less or split the
+  document); a mapping whose output passes 10000 statements (refused, naming the mapping and
+  the count, saying it was refused, not cut, and to narrow the mapping); a SPARQL engine's own
+  refusal of a mapping's answer for its rows or bytes (passed on in the engine's words); a
+  declaration that states a new term twice or with the wrong kind of value, or an include that
+  is not a glob (refused naming the file and the term); a caller without a grant ingest takes
+  (`Denied` naming every scope missing); a lift with a blank node, a source past 10000
+  documents, or a directory more than 32 below the base (refused, naming the directory and
+  its depth, saying nothing was written and to move its files nearer the base); no SPARQL engine,
+  lift or store in the kernel (`NotFound` saying what the host
   binds); any verb but `Sink` on the source graph (`Unsupported`, saying only Sink runs
   ingest); a `Sink` with non-empty `content=` (`InvalidArgument` naming `content`, saying ingest
   takes none; an empty one, as the HTTP door always sends, is none, and the door's own
@@ -345,7 +351,8 @@ and before any conformance claim.
 | 2026-12-06 | A document's lift and structure, ingest's three lines and their refusals (ledger #4800) | `tests/lift.rs` and the conformance walk over eighteen endpoints |
 | 2026-12-07 | Ingest's self-description naming both listing refusals, a `documentBase` not ending in `/` and what the fifth line counts; the refusal of a URI with no last segment (ledger #4800, review 9 run E) | Pass: `tests/lift.rs`: `the_ingest_self_description_names_its_listing_refusals_and_what_it_counts`, `a_listed_uri_with_no_last_segment_refuses_the_ingest` |
 | 2026-12-07 | The fifth line's words "among the documents lifted in this run" (ledger #4800, review 9 run C) | Pass: `tests/lift.rs` pins the exact lines; `tests/ingest_scale.rs`: `a_record_of_long_statements_is_read_in_pages_and_one_too_long_is_left_out` pins 0 on a no-change ingest |
-| 2026-12-07 | Ingest's two listing refusals ("the listing of <…> changed while it was read: N names and M URIs; ingest again", and a name with no last segment), and a lift denied on a no-change ingest (ledger #4800, review 7) | `tests/lift.rs`: `listings_of_different_lengths_refuse_the_ingest`, `a_no_change_ingest_does_not_call_the_lift` |
+| 2026-12-07 | Ingest's two listing refusals ("the listing of <…> changed while it was read: N names and M URIs; ingest again", and a name with no last segment), and a no-change ingest, which calls no lift and runs (ledger #4800, review 7) | `tests/lift.rs`: `listings_of_different_lengths_refuse_the_ingest`, `a_no_change_ingest_does_not_call_the_lift` |
+| 2026-12-07 | Two statement caps, each in its own sentence (the structure's and the mapping's), the engine's byte or row refusal passed on in its own words, a directory more than 32 below the base, and an include that is not a glob (ledger #4800, review 10 run 3) | Pass: `tests/lift.rs`: `a_structure_past_its_cap_is_refused_in_its_own_words_whatever_the_mapping_makes`, `a_mappings_answer_refused_for_its_bytes_is_not_called_a_statement_count`, `a_mappings_output_past_the_cap_is_refused_in_words`, `a_directory_past_the_walks_depth_refuses_the_ingest_in_words`, `a_declaration_with_a_glob_that_does_not_parse_is_refused_in_words` |
 
 ## References
 
