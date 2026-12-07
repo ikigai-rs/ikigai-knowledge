@@ -312,6 +312,19 @@ sink   urn:knowledge:graph:source:notes
   lift, typed, before anything is issued: `urn:sparql:construct` reads `graph=` as a
   comma-separated list, so the name would read a second resource. Ingest leaves such a
   document out, reads nothing for it, and counts it.
+- **Ordinary file names.** Ingest lists each directory twice: the names as written (what
+  `include` is matched against) and the file module's `text/uri-list` face, which spells each
+  child with canonical percent escapes. A document's IRI carries the second spelling, so
+  `my notes.txt`, `résumé.txt`, `a(b).txt`, `a&b.txt` and `100%.txt` are documents, as is a
+  name with a comma (its comma is an escape, and no longer a second graph). No encoder is
+  written here.
+- **Only changed documents are lifted.** The record states the source's own
+  `knowledge:liftedUnder`: a digest of the declared lift, the declared mapping and the
+  mapping's text. A document the record settled at its current revision under the same digest
+  is not lifted: its recorded statements stand, so a no-change ingest lifts nothing. A changed
+  mapping, mapping IRI or lift IRI lifts every document again; `include` and `mode` do not
+  change what a document lifts. A statement left out for its length is counted only when the
+  document is lifted.
 - **Passages over a lifted document.** When the source declares a lift or a mapping and the
   lift gives blocks with character ranges (a subject with one `oa:start` and one `oa:end`,
   start inclusive, end exclusive, within the text), the chunk list answers those blocks, in

@@ -674,7 +674,10 @@ impl Endpoint for LiftEndpoint {
     }
 }
 
-/// The documents under `base` that `include` takes, as ids, sorted.
+/// The documents under `base` that `include` takes, sorted by name, as the ids their IRIs carry:
+/// each path segment spelled with the file module's canonical percent escapes, so a name with a
+/// space, a parenthesis or an accented letter is one IRI. A glob is matched against the name as
+/// people write it.
 async fn documents(
     inv: &Invocation<'_>,
     source: &str,
@@ -688,33 +691,63 @@ async fn documents(
         )));
     };
     let mut found = Vec::new();
-    let mut pending: Vec<(String, usize)> = vec![(String::new(), 0)];
-    while let Some((prefix, depth)) = pending.pop() {
+    let mut pending: Vec<(String, String, usize)> = vec![(String::new(), String::new(), 0)];
+    while let Some((prefix, encoded_prefix, depth)) = pending.pop() {
         let listing = if prefix.is_empty() {
             dir.to_string()
         } else {
-            format!("{base}{}", prefix.trim_end_matches('/'))
+            format!("{base}{}", encoded_prefix.trim_end_matches('/'))
         };
-        let names = match inv.source(&iri(&listing)?).await {
-            Ok(repr) => String::from_utf8_lossy(&repr.bytes).into_owned(),
-            Err(Error::NotFound(_)) if prefix.is_empty() => String::new(),
-            Err(e) => return Err(e),
+        // The same listing twice: the names as people write them (what a glob is matched
+        // against) and the file module's `text/uri-list` face, which spells each child with
+        // canonical percent escapes (what an IRI is built from). Both are sorted by name.
+        let list = |face: Option<&'static str>| {
+            let mut request = Request::new(Verb::Source, iri(&listing)?);
+            if let Some(face) = face {
+                request = request.with_arg("as", ArgRef::Inline(face.as_bytes().to_vec()));
+            }
+            Ok::<_, Error>(request)
         };
-        for name in names.lines().map(str::trim).filter(|n| !n.is_empty()) {
+        let read_names = |result: Result<Representation>| match result {
+            Ok(repr) => Ok(String::from_utf8_lossy(&repr.bytes).into_owned()),
+            Err(Error::NotFound(_)) if prefix.is_empty() => Ok(String::new()),
+            Err(e) => Err(e),
+        };
+        let names = read_names(inv.issue(list(None)?).await)?;
+        let uris = read_names(inv.issue(list(Some("text/uri-list"))?).await)?;
+        let names: Vec<&str> = names.lines().filter(|n| !n.trim().is_empty()).collect();
+        let uris: Vec<&str> = uris.lines().filter(|n| !n.trim().is_empty()).collect();
+        if names.len() != uris.len() {
+            return Err(Error::Endpoint(format!(
+                "the listing of <{listing}> changed while it was read: {} names and {} URIs; \
+                 ingest again",
+                names.len(),
+                uris.len()
+            )));
+        }
+        for (name, uri) in names.into_iter().zip(uris) {
+            let Some(encoded) = uri.trim().rsplit('/').next().filter(|e| !e.is_empty()) else {
+                return Err(Error::Endpoint(format!(
+                    "the listing of <{listing}> names `{name}` by `{uri}`, which has no last \
+                     segment to build an IRI from"
+                )));
+            };
             let id = format!("{prefix}{name}");
+            // The IRI's spelling of the same path: every segment as the file module spells it.
+            let encoded_id = format!("{encoded_prefix}{encoded}");
             // A directory answers its listing as text/uri-list; a file refuses that face.
-            let probe = Request::new(Verb::Source, iri(&format!("{base}{id}"))?)
+            let probe = Request::new(Verb::Source, iri(&format!("{base}{encoded_id}"))?)
                 .with_arg("as", ArgRef::Inline(b"text/uri-list".to_vec()));
             let directory = inv.issue(probe).await.is_ok();
             if directory {
                 if depth + 1 < WALK_DEPTH {
-                    pending.push((format!("{id}/"), depth + 1));
+                    pending.push((format!("{id}/"), format!("{encoded_id}/"), depth + 1));
                 }
                 continue;
             }
             let taken = include.is_empty() || include.iter().any(|g| glob_matches(g, &id));
-            if taken && split_alias(&document_iri(source, &id)).is_some() {
-                found.push(id);
+            if taken && split_alias(&document_iri(source, &encoded_id)).is_some() {
+                found.push((id, encoded_id));
                 if found.len() > INGEST_DOCUMENTS {
                     return Err(Error::Endpoint(format!(
                         "source `{source}` holds more than {INGEST_DOCUMENTS} documents, the \
@@ -725,7 +758,7 @@ async fn documents(
         }
     }
     found.sort();
-    Ok(found)
+    Ok(found.into_iter().map(|(_, encoded)| encoded).collect())
 }
 
 /// A document as the record holds it: its revision and its statements, and the record's own

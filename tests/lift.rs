@@ -905,8 +905,7 @@ fn a_changed_mapping_and_a_changed_declaration_lift_every_document_again() {
         "notes",
         &DECLARATION.replace("urn:test:mapping>", "urn:test:mapping2>"),
     );
-    h.kernel
-        .cut("urn:knowledge:file:path:source/notes.ttl");
+    h.kernel.cut("urn:knowledge:file:path:source/notes.ttl");
     let third = ingest(&h, &cap).expect("after the declaration changed");
     assert!(third.contains("unchanged 3"), "{third}");
     assert_eq!(
@@ -914,6 +913,52 @@ fn a_changed_mapping_and_a_changed_declaration_lift_every_document_again() {
         first + 6,
         "every document was lifted again"
     );
+}
+
+/// Review 6, run 3, item 2: ordinary file names (a space, a parenthesis, an ampersand, a percent
+/// sign, an accented letter) are documents: each is ingested, `include` matches the name as it is
+/// written, and a name `include` does not take is not a failure.
+#[test]
+fn documents_with_ordinary_file_names_are_ingested() {
+    let h = host("ingest-names");
+    let names = [
+        "my notes.txt",
+        "r\u{e9}sum\u{e9}.txt",
+        "a(b).txt",
+        "a&b.txt",
+        "100%.txt",
+    ];
+    for (n, name) in names.iter().enumerate() {
+        write(
+            &h.scratch,
+            &format!("notes/{name}"),
+            &format!("Name {n}.\n"),
+        );
+    }
+    write(&h.scratch, "notes/my notes.md", "Not included.\n");
+    write(&h.scratch, "notes/sub dir/d e.txt", "Nested.\n");
+    let cap = caller(&h, &[]);
+    let first = ingest(&h, &cap).expect("names like these do not fail the ingest");
+    // The three of the fixture, the five above, and the nested one.
+    assert!(first.contains("added 9"), "{first}");
+    let again = ingest(&h, &cap).expect("a second ingest");
+    assert!(
+        again.contains("unchanged 9") && again.contains("inserted 0, deleted 0"),
+        "{again}"
+    );
+    // The document is read back by its IRI, the name as the file module spells it.
+    let alias = document_iri("notes", "my%20notes.txt");
+    let got = issue(
+        &h.kernel,
+        request(
+            Verb::Source,
+            &lift_iri(&alias),
+            &[("as", "application/n-triples")],
+        ),
+        &caller(&h, &[]),
+    )
+    .expect("the lift of a document whose name holds a space");
+    assert!(text(&got).contains("Name 0"), "{}", text(&got));
 }
 
 // ------------------------------------------- deep RDF is refused, never parsed (reviews 1, 2)
