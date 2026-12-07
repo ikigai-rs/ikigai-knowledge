@@ -158,7 +158,7 @@ pub fn lift_iri(document: &str) -> String {
 
 /// Whether `glob` matches the relative path `path`, as [`globset`] reads it with
 /// `literal_separator`: `*`, `?` and `[...]` stay within one segment, `**` matches any number
-/// of segments, none included, `{a,b}` is either, and `\\` escapes. A glob [`globset`]
+/// of segments, none included, `{a,b}` is either, and `\` escapes. A glob [`globset`]
 /// refuses matches nothing (a declaration stating one is refused when it is read). The match
 /// takes time linear in the path, whatever the pattern.
 ///
