@@ -316,8 +316,10 @@ sink   urn:knowledge:graph:source:notes
   its own sentence is passed on, inside this crate's own, so a byte refusal is never called a
   count. That refusal reaches the caller as an `Endpoint` refusal that says the engine
   refused to run the mapping, and it refuses the whole ingest with nothing written: the
-  engine reports every refusal of a query, an answer past its bound included, as
-  `InvalidArgument` on `query`, and offers no typed value that tells the one from the rest (its
+  engine reports a refused bound, a refused clause (SERVICE, for one) and an answer past its
+  bound as `InvalidArgument` on `query`, and those are the ones wrapped; a query that does not
+  parse is an `Endpoint` refusal in the engine's own words ("SPARQL syntax error: …"), passed
+  on unchanged. It offers no typed value that tells an answer past a bound from the rest (its
   only test reads a word of its sentence). A document whose mapped answer is past the
   engine's bound is therefore NOT left out like one past 10,000 statements. What the engine
   would need to offer is a typed refusal for an answer past a bound (a distinct error kind
@@ -383,10 +385,10 @@ sink   urn:knowledge:graph:source:notes
   whose name holds a comma, and those that could not be lifted. A document cannot be lifted
   when its own answer cannot be used: with no lift declared, it is not RDF or not valid RDF
   (`bad.ttl` that is not valid Turtle); with a lift, the lift answers no RDF or RDF that does
-  not parse; or its structure or its mapped answer is past 10,000 statements. Such a document is left
-  out and the rest of the run lands; what the record had of it stays in the graph, made
-  pending, so the next ingest lifts it again. Any other refusal (a grant missing, a lift or
-  an engine not served, a lift that refuses the document itself, or a lift with a blank
+  not parse; or its structure or its mapped answer is past 10,000 statements. Such a
+  document is left out and the rest of the run lands; what the record had of it stays in the
+  graph, made pending, so the next ingest lifts it again. Any other refusal (a grant missing, a
+  lift or an engine not served, a lift that refuses the document itself, or a lift with a blank
   node) still refuses the whole ingest with nothing written. The fifth counts a statement whose
   record line (the statement as N-Triples, written into the record with each `"` and `\` doubled)
   is longer than the 524,288 bytes (`UPDATE_BYTES`) this crate puts in one update: it is left out

@@ -1712,7 +1712,9 @@ fn the_ingest_self_description_names_its_listing_refusals_and_what_it_counts() {
         "no last segment",
         "left out of the documents lifted in this run",
         "a glob that does not parse or is longer than 1024 bytes",
-        "a structure or a mapped answer past 10000 statements, RDF past 8 MiB",
+        "a structure or a mapped answer past 10000 statements, a lift's RDF past 8 MiB",
+        "the SPARQL engine refusing to run the mapping (a mapped answer past its byte or row",
+        "which refuses the whole ingest",
     ] {
         assert!(catalog.contains(words), "the catalog lacks {words}");
     }
@@ -2090,4 +2092,49 @@ fn a_kept_documents_statements_survive_another_documents_removal_in_the_same_run
         "{graph:?}"
     );
     assert!(described(&graph, "Alpha one."), "{graph:?}");
+}
+
+// ------------------------------------------------------------- review 12
+
+/// Review 12 item 2: a mapping that does not parse is an `Endpoint` refusal in the engine's own
+/// syntax sentence, passed on unchanged, and the ingest writes nothing.
+#[test]
+fn a_mapping_that_does_not_parse_refuses_the_ingest_with_the_engines_syntax_sentence() {
+    let sparql = ikigai_sparql::space();
+    let h = host_sparql("lift-bad-mapping", "CONSTRUCT { ?s ?p", false, sparql);
+    let err = ingest(&h, &caller(&h, &[])).unwrap_err();
+    assert!(matches!(err, Error::Endpoint(_)), "{err:?}");
+    let message = err.to_string();
+    assert!(message.contains("SPARQL syntax error"), "{message}");
+    assert!(!message.contains("refused to run the mapping"), "{message}");
+    assert!(stored(&h, &source_graph("notes")).is_empty());
+}
+
+/// Review 12 item 3: a glob past the bound is quoted by its first 64 characters, cut on a
+/// character boundary, and the sentence still states the length.
+#[test]
+fn a_glob_past_the_bound_is_quoted_cut_in_the_refusal() {
+    let h = host("lift-cut-glob");
+    let glob = format!("{}*", "a".repeat(1_500_000));
+    h.scratch
+        .declare("notes", &DECLARATION.replace("**/*.txt", &glob));
+    let message = ingest(&h, &caller(&h, &[])).unwrap_err().to_string();
+    assert!(message.len() < 600, "{} bytes", message.len());
+    assert!(message.contains("1500001 bytes"), "{message}");
+    assert!(
+        message.contains(&format!("{}…", "a".repeat(64))),
+        "{message}"
+    );
+    // Multi-byte: 513 `é` is 1026 bytes; cut by characters, never inside one.
+    let h = host("lift-cut-glob-multibyte");
+    let glob = "é".repeat(513);
+    h.scratch
+        .declare("notes", &DECLARATION.replace("**/*.txt", &glob));
+    let message = ingest(&h, &caller(&h, &[])).unwrap_err().to_string();
+    assert!(
+        message.contains(&format!("{}…", "é".repeat(64))),
+        "{message}"
+    );
+    assert!(message.contains("1026 bytes"), "{message}");
+    assert!(message.len() < 600, "{} bytes", message.len());
 }

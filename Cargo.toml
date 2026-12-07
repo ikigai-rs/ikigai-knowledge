@@ -34,7 +34,8 @@ ikigai-rdf = { version = "0.7.0", default-features = false }
 # A source's `knowledge:include` globs, matched in time linear in the path (ripgrep's glob
 # crate, on regex-automata). Default features off: no `log`. Only the dev graph (oxigraph's
 # regex) already links what it needs; a fresh resolve of this crate adds `globset`, `bstr`,
-# `aho-corasick`, `regex-automata`, `regex-syntax` and `memchr`. ⚠ `"0.4.16"` is `<0.5.0`.
+# `aho-corasick`, `regex-automata` and `regex-syntax` (`memchr` is already linked).
+# ⚠ `"0.4.16"` is `<0.5.0`.
 globset = { version = "0.4.16", default-features = false }
 
 # oxrdf draws on `rand` for blank-node ids; on wasm32-unknown-unknown its entropy comes from

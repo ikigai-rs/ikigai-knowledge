@@ -180,6 +180,21 @@ pub fn glob_matches(glob: &str, path: &str) -> bool {
 /// size is not bounded by its parser, so a longer glob is refused before it is compiled.
 pub(crate) const GLOB_BYTES: usize = 1024;
 
+/// How many characters of a glob past [`GLOB_BYTES`] a refusal quotes.
+const GLOB_QUOTE_CHARS: usize = 64;
+
+/// `glob` as a refusal quotes it: whole when it is within [`GLOB_BYTES`], else its first
+/// [`GLOB_QUOTE_CHARS`] characters (cut on a character boundary) and `…`. The sentence states
+/// the glob's length separately, so a declaration of megabytes is not echoed back.
+fn quoted_glob(glob: &str) -> String {
+    if glob.len() <= GLOB_BYTES {
+        return glob.to_string();
+    }
+    let mut cut: String = glob.chars().take(GLOB_QUOTE_CHARS).collect();
+    cut.push('…');
+    cut
+}
+
 /// `glob` as [`glob_matches`] reads it, or the sentence its parser refused it with.
 fn parse_glob(glob: &str) -> std::result::Result<globset::Glob, String> {
     if glob.len() > GLOB_BYTES {
@@ -282,9 +297,10 @@ pub(crate) async fn read_config(inv: &Invocation<'_>, name: &str) -> Result<Sour
             Term::Literal(l) if !l.value().trim().is_empty() && !l.value().contains('\n') => {
                 let glob = l.value().trim();
                 if let Err(e) = parse_glob(glob) {
+                    let shown = quoted_glob(glob);
                     return Err(refuse(
                         INCLUDE,
-                        &format!("as \"{glob}\", which is not a glob ({e})"),
+                        &format!("as \"{shown}\", which is not a glob ({e})"),
                     ));
                 }
                 include.push(glob.to_string())
@@ -622,9 +638,10 @@ async fn lift_checked(
 }
 
 /// The engine's own refusal of the mapping's run, as a caller of the lift or of ingest can act
-/// on it. The engine refuses a query it cannot parse, a bound it was given and an answer past
-/// its own bound all as `InvalidArgument` on `query`, an argument the caller never gave, and
-/// offers no typed value that tells an answer past a bound from the rest: the one test it has
+/// on it. The engine refuses a refused bound, a refused clause (SERVICE, for one) and an
+/// answer past its own bound as `InvalidArgument` on `query`, an argument the caller never
+/// gave, and those are the ones wrapped here. A query that does not parse is an `Endpoint`
+/// refusal in the engine's own words, passed on unchanged. The engine offers no typed value that tells an answer past a bound from the rest: the one test it has
 /// reads a word of its sentence, which this crate does not do. So an answer past a bound
 /// cannot be left out with its document, and refuses the whole ingest, in the engine's words.
 fn engine_refusal(error: Error, mapping: &str, document: &str) -> Error {
@@ -731,7 +748,8 @@ impl Endpoint for LiftEndpoint {
                  yours: without the lift's or the mapping's scope you are refused before the \
                  document is read. A document that is not RDF, of a source that declares no \
                  lift, is not-found. The structure and the mapped answer each at most 10000 \
-                 statements, each refused past that in its own sentence. Takes \
+                 statements, each refused past that in its own sentence. The SPARQL engine \
+                 refusing to run the mapping reaches you as an Endpoint refusal. Takes \
                  urn:cap:knowledge:read:source:name:{s}. text/turtle by default, \
                  as=application/n-triples. Cached under the document's and the mapping's \
                  threads.",
@@ -1601,7 +1619,7 @@ impl Endpoint for IngestEndpoint {
                  the documents, graph and mode; added, replaced, removed and unchanged \
                  documents; statements inserted and deleted; documents left out because their \
                  name holds a comma or because they could not be lifted (a lift that answers no RDF or RDF that does \
-                 not parse, a structure or a mapped answer past 10000 statements, RDF past \
+                 not parse, a structure or a mapped answer past 10000 statements, a lift's RDF past \
                  8 MiB or nested past the depth bound; what the record had \
                  of one stays, and it is lifted again next time); and statements left out of the documents lifted in this run because their record \
                  line is longer than one update (512 KiB). Refused, before anything is written: any \
@@ -1611,7 +1629,8 @@ impl Endpoint for IngestEndpoint {
                  a grant below, a declaration with no knowledge:documentBase or one not ending in `/`, a directory whose two listings differ in length or name a child with no last segment, more than \
                  10000 documents, a directory more than 32 below the base, a document name longer \
                  than 512 bytes, a lift with a blank node, a glob that does not parse or is \
-                 longer than 1024 bytes, and a kernel with no store, lift or SPARQL engine bound. Takes \
+                 longer than 1024 bytes, the SPARQL engine refusing to run the mapping (a mapped answer past its byte or row \
+                 bound included) which refuses the whole ingest, and a kernel with no store, lift or SPARQL engine bound. Takes \
                  urn:cap:knowledge:read:source:name:{s}, \
                  urn:cap:store:write:graph:<both graphs>, \
                  urn:cap:store:read:graph:<the record>, and what each lift takes.",
