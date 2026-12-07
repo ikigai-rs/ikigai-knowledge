@@ -167,7 +167,7 @@ words, the tests pin those lines exactly, and this file says what has not been t
   lines, `ingest {s}: {n} document(s) into {graph}, mode {Mirror|Seed|Read}`, then
   `added {n}, replaced {n}, removed {n}, unchanged {n}`, then
   `statements inserted {n}, deleted {n}`, then
-  `left out {n}: a document whose name holds a comma cannot be lifted`, then
+  `left out {n}: {n} whose name holds a comma, {n} that could not be lifted`, then
   `left out {n} statement(s) among the documents lifted in this run: each, as the record writes it, is longer than the 524288 bytes this crate puts in one update`
   (`statement` for one). A second ingest with nothing changed answers the same five lines with
   every count but `unchanged` at 0.
@@ -353,6 +353,7 @@ and before any conformance claim.
 | 2026-12-07 | The fifth line's words "among the documents lifted in this run" (ledger #4800, review 9 run C) | Pass: `tests/lift.rs` pins the exact lines; `tests/ingest_scale.rs`: `a_record_of_long_statements_is_read_in_pages_and_one_too_long_is_left_out` pins 0 on a no-change ingest |
 | 2026-12-07 | Ingest's two listing refusals ("the listing of <…> changed while it was read: N names and M URIs; ingest again", and a name with no last segment), and a no-change ingest, which calls no lift and runs (ledger #4800, review 7) | `tests/lift.rs`: `listings_of_different_lengths_refuse_the_ingest`, `a_no_change_ingest_does_not_call_the_lift` |
 | 2026-12-07 | Two statement caps, each in its own sentence (the structure's and the mapping's), the engine's byte or row refusal passed on in its own words, a directory more than 32 below the base, and an include that is not a glob (ledger #4800, review 10 run 3) | Pass: `tests/lift.rs`: `a_structure_past_its_cap_is_refused_in_its_own_words_whatever_the_mapping_makes`, `a_mappings_answer_refused_for_its_bytes_is_not_called_a_statement_count`, `a_mappings_output_past_the_cap_is_refused_in_words`, `a_directory_past_the_walks_depth_refuses_the_ingest_in_words`, `a_declaration_with_a_glob_that_does_not_parse_is_refused_in_words` |
+| 2026-12-07 | Ingest's fourth line now reads `left out {n}: {n} whose name holds a comma, {n} that could not be lifted`, and its self-description says a document that cannot be lifted is left out and lifted again next time (ledger #4800, review 10 run 3 item 8) | Pass: `tests/lift.rs`: `a_document_that_cannot_be_lifted_is_left_out_and_counted_and_the_rest_lands`, `a_bad_turtle_document_of_a_source_with_no_lift_is_left_out_and_counted`, and the exact lines in `ingest_lifts_each_included_document_and_a_second_ingest_does_nothing` |
 
 ## References
 

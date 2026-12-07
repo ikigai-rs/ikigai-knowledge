@@ -482,14 +482,19 @@ async fn read_mapping(inv: &Invocation<'_>, source: &str, mapping: &str) -> Resu
     })
 }
 
-/// The structure of `document`: the lift's answer for it, or the document itself when the
-/// source declares no lift and it is already RDF.
+/// A document's lift, or why THAT document cannot be lifted: its own answer is no RDF, does
+/// not parse, or is past a bound. The outer `Result` is every other refusal (a grant, a lift
+/// or an engine not served, the source's own declaration), which no other document escapes.
+type Lifted = std::result::Result<Vec<Triple>, Error>;
+
+/// The structure of `document`, bounded: the lift's answer for it, or the document itself when
+/// the source declares no lift and it is already RDF.
 async fn structure(
     inv: &Invocation<'_>,
     document: &str,
     source: &str,
     config: &SourceConfig,
-) -> Result<Vec<Triple>> {
+) -> Result<Lifted> {
     let (repr, what) = match &config.lift {
         Some(lift) => {
             let request = Request::new(Verb::Source, iri(lift)?)
@@ -516,22 +521,23 @@ async fn structure(
                 Err(e) => return Err(e),
             };
             if rdf_media(&repr.repr_type.media_type).is_none() {
-                return Err(Error::NotFound(format!(
+                return Ok(Err(Error::NotFound(format!(
                     "`{document}` has no lift: the source `{source}` declares no lift \
                      (knowledge:lift), and the document is served as {}, not RDF",
                     repr.repr_type.media_type
-                )));
+                ))));
             }
             (repr, format!("`{document}`"))
         }
     };
     let Some(media) = rdf_media(&repr.repr_type.media_type) else {
-        return Err(Error::Endpoint(format!(
+        return Ok(Err(Error::Endpoint(format!(
             "{what} answered {}, not RDF: a lift answers Turtle, N-Triples, N-Quads or TriG",
             repr.repr_type.media_type
-        )));
+        ))));
     };
-    parse_rdf(&repr.bytes, media, document, &what)
+    Ok(parse_rdf(&repr.bytes, media, document, &what)
+        .and_then(|triples| structure_bounded(document, &triples).map(|()| triples)))
 }
 
 /// The lift of `document`: its structure with the mapping applied, bounded.
@@ -541,15 +547,23 @@ pub(crate) async fn lift_of(
     source: &str,
     config: &SourceConfig,
 ) -> Result<Vec<Triple>> {
+    lift_checked(inv, document, source, config).await?
+}
+
+/// The lift of `document`, or why that document cannot be lifted ([`Lifted`]).
+async fn lift_checked(
+    inv: &Invocation<'_>,
+    document: &str,
+    source: &str,
+    config: &SourceConfig,
+) -> Result<Lifted> {
     // Before anything is issued: a name that would read as two graphs reads nothing.
     carried(document).map_err(|detail| Error::InvalidArgument {
         name: "d".to_string(),
         detail,
     })?;
     let Some(mapping) = &config.mapping else {
-        let triples = structure(inv, document, source, config).await?;
-        structure_bounded(document, &triples)?;
-        return Ok(triples);
+        return structure(inv, document, source, config).await;
     };
     // The mapping first, then the structure: a caller who may not read either is refused
     // before the document is read.
@@ -577,16 +591,22 @@ pub(crate) async fn lift_of(
                  {SPARQL_CONSTRUCT} in this kernel to run it; a host binds ikigai-sparql there"
             )))
         }
-        Err(e) => return Err(e),
+        // The engine read the structure through the kernel, so a structure that cannot be
+        // lifted reaches here as the engine's refusal: asked again, here, it says so by type.
+        Err(e) => {
+            return match structure(inv, document, source, config).await {
+                Ok(Err(unliftable)) => Ok(Err(unliftable)),
+                _ => Err(e),
+            }
+        }
     };
-    let triples = parse_rdf(
+    Ok(parse_rdf(
         &repr.bytes,
         NTRIPLES,
         document,
         &format!("the mapping <{mapping}> over `{document}`"),
-    )?;
-    bounded(document, mapping, &triples)?;
-    Ok(triples)
+    )
+    .and_then(|triples| bounded(document, mapping, &triples).map(|()| triples)))
 }
 
 /// The blocks a lifted document gives, as character ranges: every subject with one
@@ -628,8 +648,7 @@ impl Endpoint for StructureEndpoint {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
         let (document, source, _) = alias_arg(inv)?;
         let config = read_config(inv, source).await?;
-        let triples = structure(inv, document, source, &config).await?;
-        structure_bounded(document, &triples)?;
+        let triples = structure(inv, document, source, &config).await??;
         write_graph(triples, NTRIPLES)
     }
 
@@ -1292,6 +1311,8 @@ impl Endpoint for IngestEndpoint {
         // What each document states now, lifted under the caller's capability.
         let mut now: BTreeMap<String, Current> = BTreeMap::new();
         let mut left_out = 0;
+        let mut unliftable = 0;
+        let mut kept: BTreeMap<String, Recorded> = BTreeMap::new();
         let mut too_long = 0;
         for id in &ids {
             let alias = document_iri(source, id);
@@ -1332,7 +1353,18 @@ impl Endpoint for IngestEndpoint {
                     }
                 }
             }
-            let triples = lift_of(inv, &alias, source, &config).await?;
+            // A document that cannot be lifted is left out and counted, never the whole run:
+            // what the record had of it stays, made pending so the next ingest lifts it again.
+            let triples = match lift_checked(inv, &alias, source, &config).await? {
+                Ok(triples) => triples,
+                Err(_) => {
+                    unliftable += 1;
+                    if let Some(before) = recorded.get(&alias) {
+                        kept.insert(alias, before.clone());
+                    }
+                    continue;
+                }
+            };
             if let Some(t) = triples.iter().find(|t| {
                 matches!(t.subject, NamedOrBlankNode::BlankNode(_))
                     || matches!(t.object, Term::BlankNode(_))
@@ -1373,7 +1405,12 @@ impl Endpoint for IngestEndpoint {
         let mut settle_delete: BTreeSet<String> = BTreeSet::new();
         let mut forget: BTreeSet<String> = BTreeSet::new();
         // What some current document states: never deleted, whoever stated it before.
-        let stated: BTreeSet<&String> = now.values().flat_map(|r| &r.statements).collect();
+        // A kept document's statements count as stated: they stay until it lifts again.
+        let stated: BTreeSet<&String> = now
+            .values()
+            .flat_map(|r| &r.statements)
+            .chain(kept.values().flat_map(|r| &r.statements))
+            .collect();
         for (alias, current) in &now {
             let before = recorded.get(alias);
             let settled = before.and_then(Recorded::revision);
@@ -1409,8 +1446,15 @@ impl Endpoint for IngestEndpoint {
             pend_insert.extend(pending);
             settle_insert.extend(settled);
         }
+        // A kept document is made pending, its statements still named, so the next ingest
+        // lifts it again, whatever its revision and the fingerprint then.
+        for (alias, before) in &kept {
+            let pending = record_lines(alias, PENDING, &before.statements);
+            pend_delete.extend(before.lines.difference(&pending).cloned());
+            pend_insert.extend(pending);
+        }
         for (alias, before) in &recorded {
-            if now.contains_key(alias) {
+            if now.contains_key(alias) || kept.contains_key(alias) {
                 continue;
             }
             removed += 1;
@@ -1498,12 +1542,14 @@ impl Endpoint for IngestEndpoint {
             "ingest {source}: {documents} {noun} into {graph}, mode {}\n\
              added {added}, replaced {replaced}, removed {removed}, unchanged {unchanged}\n\
              statements inserted {}, deleted {}\n\
-             left out {left_out}: a document whose name holds a comma cannot be lifted\n\
+             left out {}: {left_out} whose name holds a comma, {unliftable} that could not be \
+             lifted\n\
              left out {too_long} {statement_noun} among the documents lifted in this run: each, as the record writes it, is longer than \
              the {RECORD_LINE_BYTES} bytes this crate puts in one update\n",
             config.mode_name(),
             inserted.len(),
-            deleted.len()
+            deleted.len(),
+            left_out + unliftable
         );
         Ok(Representation::new(ReprType::new(TEXT), body.into_bytes()))
     }
@@ -1524,7 +1570,8 @@ impl Endpoint for IngestEndpoint {
                  whatever writes. Answers what it did as counts, text/plain, in five lines: \
                  the documents, graph and mode; added, replaced, removed and unchanged \
                  documents; statements inserted and deleted; documents left out because their \
-                 name holds a comma; and statements left out of the documents lifted in this run because their record \
+                 name holds a comma or because they could not be lifted (what the record had \
+                 of one stays, and it is lifted again next time); and statements left out of the documents lifted in this run because their record \
                  line is longer than one update (512 KiB). Refused, before anything is written: any \
                  verb but Sink (unsupported), a Sink with non-empty content or any argument but \
                  the HTTP door's own (received, client, principal, content-type, as), an \

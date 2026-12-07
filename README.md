@@ -364,15 +364,23 @@ sink   urn:knowledge:graph:source:notes
   ingest notes: 3 documents into urn:knowledge:graph:source:notes, mode Mirror
   added 0, replaced 1, removed 0, unchanged 2
   statements inserted 2, deleted 2
-  left out 0: a document whose name holds a comma cannot be lifted
+  left out 0: 0 whose name holds a comma, 0 that could not be lifted
   left out 0 statements among the documents lifted in this run: each, as the record writes it, is longer than the 524288 bytes this crate puts in one update
   ```
 
-  The last two lines are on every answer. The fifth counts a statement whose record line (the
-  statement as N-Triples, written into the record with each `"` and `\` doubled) is longer
-  than the 524,288 bytes (`UPDATE_BYTES`) this crate puts in one update: it is left out of the
-  graph, never cut, and the sentence says what was measured, which is the record line, not the
-  statement. One such statement reads "left out 1 statement".
+  The last two lines are on every answer. The fourth counts the documents left out: those
+  whose name holds a comma, and those that could not be lifted. A document cannot be lifted
+  when its own answer cannot be used: with no lift declared, it is not RDF or not valid RDF
+  (`bad.ttl` that is not valid Turtle); with a lift, the lift answers no RDF or RDF that does
+  not parse; or its structure or its mapped answer is past a bound. Such a document is left
+  out and the rest of the run lands; what the record had of it stays in the graph, made
+  pending, so the next ingest lifts it again. Any other refusal (a grant missing, a lift or
+  an engine not served, a lift that refuses the document itself, or a lift with a blank
+  node) still refuses the whole ingest with nothing written. The fifth counts a statement whose
+  record line (the statement as N-Triples, written into the record with each `"` and `\` doubled)
+  is longer than the 524,288 bytes (`UPDATE_BYTES`) this crate puts in one update: it is left out
+  of the graph, never cut, and the sentence says what was measured, which is the record line, not
+  the statement. One such statement reads "left out 1 statement".
 
   "statements inserted" counts what ingest sends the graph, not the net change: for a document
   that is new, pending (a run stopped midway through it) or recorded in an older shape, every

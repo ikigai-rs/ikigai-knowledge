@@ -506,7 +506,7 @@ fn ingest_lifts_each_included_document_and_a_second_ingest_does_nothing() {
         "ingest notes: 3 documents into urn:knowledge:graph:source:notes, mode Mirror\n\
          added 3, replaced 0, removed 0, unchanged 0\n\
          statements inserted 13, deleted 0\n\
-         left out 0: a document whose name holds a comma cannot be lifted\n\
+         left out 0: 0 whose name holds a comma, 0 that could not be lifted\n\
          left out 0 statements among the documents lifted in this run: each, as the record writes it, is longer than the 524288 bytes this crate puts in one update\n",
         "{first}"
     );
@@ -524,7 +524,7 @@ fn ingest_lifts_each_included_document_and_a_second_ingest_does_nothing() {
         "ingest notes: 3 documents into urn:knowledge:graph:source:notes, mode Mirror\n\
          added 0, replaced 0, removed 0, unchanged 3\n\
          statements inserted 0, deleted 0\n\
-         left out 0: a document whose name holds a comma cannot be lifted\n\
+         left out 0: 0 whose name holds a comma, 0 that could not be lifted\n\
          left out 0 statements among the documents lifted in this run: each, as the record writes it, is longer than the 524288 bytes this crate puts in one update\n"
     );
     assert_eq!(stored(&h, &source_graph("notes")), graph, "nothing changed");
@@ -1887,4 +1887,84 @@ fn a_block_past_the_documents_length_is_no_passage() {
     // One character more and the block is in range: the check is the length, no other.
     edit(&h, "notes/a.txt", "Alpha one.\n\nAlpha two.!");
     assert!(list(&h).contains(&ikigai_knowledge::passage_iri(&alias, 12, 23)));
+}
+
+/// Run 3 item 8: a document whose lift is not valid RDF is left out and counted; a good edit
+/// in the same run lands; what the record had of a document that turns bad stays, and it is
+/// lifted again when it is mended.
+#[test]
+fn a_document_that_cannot_be_lifted_is_left_out_and_counted_and_the_rest_lands() {
+    let h = host_uncached("lift-unliftable");
+    let cap = caller(&h, &[]);
+    ingest(&h, &cap).unwrap();
+    // The stub lift writes a line into a Turtle string as it is: a `"` makes it invalid.
+    write(&h.scratch, "notes/bad.txt", "He said \"hi.\n");
+    edit(&h, "notes/b.txt", "Beta changed.\n");
+    let answer = ingest(&h, &cap).unwrap();
+    assert!(
+        answer.contains("left out 1: 0 whose name holds a comma, 1 that could not be lifted\n"),
+        "{answer}"
+    );
+    assert!(
+        answer.contains("added 0, replaced 1, removed 0, unchanged 2"),
+        "{answer}"
+    );
+    let graph = stored(&h, &source_graph("notes"));
+    assert!(described(&graph, "Beta changed."), "{graph:?}");
+    assert!(!described(&graph, "Beta one."), "{graph:?}");
+    // A document that lifted before and turns bad keeps its statements.
+    edit(&h, "notes/a.txt", "Alpha \"one.\n");
+    let answer = ingest(&h, &cap).unwrap();
+    assert!(answer.contains("2 that could not be lifted"), "{answer}");
+    assert!(answer.contains("removed 0"), "{answer}");
+    let graph = stored(&h, &source_graph("notes"));
+    assert!(described(&graph, "Alpha one."), "{graph:?}");
+    // Mended, it is lifted again (it was left pending), and its old statements go.
+    edit(&h, "notes/a.txt", "Alpha mended.\n");
+    std::fs::remove_file(h.scratch.knowledge().join("notes/bad.txt")).unwrap();
+    let answer = ingest(&h, &cap).unwrap();
+    assert!(
+        answer.contains("left out 0: 0 whose name holds a comma, 0 that"),
+        "{answer}"
+    );
+    assert!(answer.contains("replaced 1, removed 0"), "{answer}");
+    let graph = stored(&h, &source_graph("notes"));
+    assert!(described(&graph, "Alpha mended."), "{graph:?}");
+    assert!(!described(&graph, "Alpha one."), "{graph:?}");
+    // And a second ingest changes nothing.
+    let again = ingest(&h, &cap).unwrap();
+    assert!(
+        again.contains("added 0, replaced 0, removed 0, unchanged 3"),
+        "{again}"
+    );
+}
+
+/// Run 3 item 8, the note's own case: with no lift declared, `bad.ttl` (not valid Turtle) is
+/// left out and counted, and `good.ttl` beside it lands.
+#[test]
+fn a_bad_turtle_document_of_a_source_with_no_lift_is_left_out_and_counted() {
+    let h = host("lift-bad-ttl");
+    h.scratch.declare(
+        "notes",
+        "@prefix knowledge: <https://ikigai-rs.dev/ns/knowledge#> .
+<> knowledge:documentBase <urn:knowledge:file:path:notes/> ; knowledge:include \"**/*.ttl\" .
+",
+    );
+    write(
+        &h.scratch,
+        "notes/good.ttl",
+        "<urn:x:a> <urn:x:p> \"good\" .\n",
+    );
+    write(&h.scratch, "notes/bad.ttl", "<urn:x:a> <urn:x:p> \"bad .\n");
+    let answer = ingest(&h, &caller(&h, &[])).unwrap();
+    assert!(
+        answer.contains("ingest notes: 1 document")
+            && answer
+                .contains("left out 1: 0 whose name holds a comma, 1 that could not be lifted"),
+        "{answer}"
+    );
+    assert_eq!(
+        stored(&h, &source_graph("notes")),
+        vec!["<urn:x:a> <urn:x:p> \"good\" .".to_string()]
+    );
 }
