@@ -527,16 +527,30 @@ fn a_caller_sees_a_typed_error_when_the_peer_is_down_and_it_is_never_cached() {
         .expect("the door's thread")
         .expect("a drain");
     assert!(matches!(served, Served::Drained { .. }), "drained");
-    let start = now();
-    let down = graphs(&kernel, &cap).unwrap_err();
-    let waited = start.elapsed();
-    eprintln!("peer down: {down:?} after {waited:?}");
-    // A typed transport error, never a stale list and never a `Denied`.
-    assert!(
-        matches!(down, Error::Unavailable(_) | Error::Timeout(_)),
-        "{down:?}"
-    );
-    // Nothing of it is held: the next read asks the peer again, and fails again.
-    assert!(!kernel.is_cached(&graphs_request(), &cap));
-    assert!(graphs(&kernel, &cap).is_err());
+    // What a caller pays per read while the peer is down (resolve 0.8.0, `ForwardingEndpoint`):
+    // the forward itself runs to the transport's 5 s connect bound; a read whose contract memo
+    // (`CONTRACT_TTL`, 5 s) has expired, with no silence recorded in the last 30 s
+    // (`DESCRIBE_COOLDOWN`), first pays a `Meta` to the same bound, and records the silence;
+    // while that record holds, the describe answers at once. So: 5 s, then 10 s, then 5 s.
+    let read = |expected: std::ops::Range<Duration>, which: &str| {
+        let start = now();
+        let down = graphs(&kernel, &cap).unwrap_err();
+        let waited = start.elapsed();
+        eprintln!("peer down, {which} read: {down:?} after {waited:?}");
+        // A typed transport error, never a stale list and never a `Denied`.
+        assert!(matches!(down, Error::Timeout(_)), "{which} read: {down:?}");
+        assert!(
+            expected.contains(&waited),
+            "{which} read waited {waited:?}, expected {expected:?}"
+        );
+        // Nothing of it is held: the next read asks the peer again.
+        assert!(!kernel.is_cached(&graphs_request(), &cap), "{which} read");
+    };
+    let s = Duration::from_secs;
+    // Inside the memo the first read held: the forward alone.
+    read(s(4)..s(9), "first");
+    // The memo has expired and no silence is recorded: a `Meta`, then the forward.
+    read(s(9)..s(15), "second");
+    // The silence is recorded for 30 s: the forward alone again.
+    read(s(4)..s(9), "third");
 }
