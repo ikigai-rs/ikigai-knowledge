@@ -163,12 +163,14 @@ words, the tests pin those lines exactly, and this file says what has not been t
 - **A document's lift and structure** (`urn:knowledge:lift:document:{d}`,
   `urn:knowledge:structure:document:{d}`): Turtle by default (the lift) and N-Triples, for
   programs; people read them in an editor or through a client.
-- **Ingest's answer** (a `Sink` on `urn:knowledge:graph:source:{s}`, `text/plain`): four
+- **Ingest's answer** (a `Sink` on `urn:knowledge:graph:source:{s}`, `text/plain`): five
   lines, `ingest {s}: {n} document(s) into {graph}, mode {Mirror|Seed|Read}`, then
   `added {n}, replaced {n}, removed {n}, unchanged {n}`, then
   `statements inserted {n}, deleted {n}`, then
-  `left out {n}: a document whose name holds a comma cannot be lifted`, and a fifth: `left out {n} statements: each longer than the 524288 bytes one update holds`. A second ingest with
-  nothing changed answers the same four lines with every count but `unchanged` at 0.
+  `left out {n}: a document whose name holds a comma cannot be lifted`, then
+  `left out {n} statement(s): each, as the record writes it, is longer than the 524288 bytes this crate puts in one update`
+  (`statement` for one). A second ingest with nothing changed answers the same five lines with
+  every count but `unchanged` at 0.
 - **Their refusals**: a document that is not a source's (`InvalidArgument` naming `d`); a
   document of a source that declares no lift and is not RDF (`NotFound` saying the source
   declares no lift and naming the type it is served as); a lift or mapping the caller may not
@@ -333,6 +335,7 @@ and before any conformance claim.
 | 2026-11-27 | The verdict's `judged passage` line, naming the passage as of its document's revision (ledger #3858) | `tests/draft.rs`: `a_verdict_cites_the_passage_as_of_the_revision_the_person_judged` |
 | 2026-12-06 | Ingest's fourth line (documents left out), and refusals of a verb but Sink, of `content=`, of a name with a comma and of deep or large RDF (ledger #4800, review 1) | `tests/lift.rs` and `tests/ingest_scale.rs` |
 | 2026-12-06 | Ingest's fifth line (statements left out for length) (ledger #4800, review 2 part B) | `tests/lift.rs` pins the exact five lines; `tests/ingest_scale.rs` pins the count of one |
+| 2026-12-06 | The fifth line's sentence says what is measured (the record line), and says "statement" for one (ledger #4800, review 3) | `tests/lift.rs` and `tests/ingest_scale.rs` pin the words |
 | 2026-12-06 | A document's lift and structure, ingest's three lines and their refusals (ledger #4800) | `tests/lift.rs` and the conformance walk over eighteen endpoints |
 
 ## References

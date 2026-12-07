@@ -364,7 +364,7 @@ fn ingest_lifts_each_included_document_and_a_second_ingest_does_nothing() {
          added 3, replaced 0, removed 0, unchanged 0\n\
          statements inserted 13, deleted 0\n\
          left out 0: a document whose name holds a comma cannot be lifted\n\
-         left out 0 statements: each longer than the 524288 bytes one update holds\n",
+         left out 0 statements: each, as the record writes it, is longer than the 524288 bytes this crate puts in one update\n",
         "{first}"
     );
     let graph = stored(&h, &source_graph("notes"));
@@ -382,7 +382,7 @@ fn ingest_lifts_each_included_document_and_a_second_ingest_does_nothing() {
          added 0, replaced 0, removed 0, unchanged 3\n\
          statements inserted 0, deleted 0\n\
          left out 0: a document whose name holds a comma cannot be lifted\n\
-         left out 0 statements: each longer than the 524288 bytes one update holds\n"
+         left out 0 statements: each, as the record writes it, is longer than the 524288 bytes this crate puts in one update\n"
     );
     assert_eq!(stored(&h, &source_graph("notes")), graph, "nothing changed");
     // Nothing changed, so every lift was served from the cache.

@@ -789,14 +789,11 @@ pub const UPDATE_BYTES: usize = 512 * 1024;
 const RECORD_PAGE_BYTES: usize = 8 * 1024 * 1024;
 /// The most bytes one statement of the record takes as N-Triples: a statement whose record
 /// line would be longer is left out of the ingest and counted, so every record line fits one
-/// update and [`RECORD_PAGE_LINES`] of them fit one page.
+/// update.
 const RECORD_LINE_BYTES: usize = UPDATE_BYTES;
-/// How many record statements one read takes: as many as fit [`RECORD_PAGE_BYTES`] at the
-/// longest a record line can be, so a page is bounded by bytes whatever the lines hold.
-const RECORD_PAGE_LINES: usize = RECORD_PAGE_BYTES / (RECORD_LINE_BYTES + 1024);
-/// How many characters of a record literal a page's key holds: a whole revision, or a chunk's
-/// opening digest line, so no two literals of one document share a key.
-const RECORD_KEY_CHARS: usize = 160;
+/// How many `(subject, hash, length)` entries one sizing read takes: each is a short line, so
+/// 20,000 of them are well under one answer, and 5,000 documents are one read.
+const RECORD_SIZING_LINES: usize = 20_000;
 
 /// The record's statements about `alias` at `revision` stating `statements`.
 fn record_lines(alias: &str, revision: &str, statements: &BTreeSet<String>) -> BTreeSet<String> {
@@ -856,61 +853,115 @@ fn sparql_string(text: &str) -> String {
     out
 }
 
-/// The key a record page resumes after: the subject and the literal's first characters.
-fn record_key(t: &Triple) -> (String, String) {
-    let subject = match &t.subject {
-        NamedOrBlankNode::NamedNode(n) => n.as_str().to_string(),
-        other => other.to_string(),
-    };
-    let object = match &t.object {
-        Term::Literal(l) => l.value(),
-        Term::NamedNode(n) => n.as_str(),
-        _ => "",
-    };
-    (subject, object.chars().take(RECORD_KEY_CHARS).collect())
+/// `construct` on the record graph, an empty answer when the graph has no statements yet.
+async fn construct_record(inv: &Invocation<'_>, graph: &str, query: &str) -> Result<Vec<Triple>> {
+    match crate::graph::construct(inv, &[graph.to_string()], query).await {
+        Ok(t) => Ok(t),
+        Err(Error::NotFound(_)) => Ok(Vec::new()),
+        Err(Error::Unresolved(_)) => Err(Error::NotFound(
+            "no store answers urn:iki:store:graph-construct in this kernel; a host \
+             ingests by binding ikigai-store beside this space"
+                .to_string(),
+        )),
+        Err(e) => Err(e),
+    }
 }
 
-/// Every statement of `graph` with `predicate`, read in pages of `page`, each resuming after
-/// the last key the one before it read, never at an offset.
-async fn read_paged(
-    inv: &Invocation<'_>,
-    graph: &str,
-    predicate: &str,
-    page: usize,
-) -> Result<Vec<Triple>> {
-    let mut out = Vec::new();
-    let mut after: Option<(String, String)> = None;
+/// A record statement's key: its subject and the SHA-256 of its whole literal, so two literals
+/// that share their opening characters still have two keys.
+type RecordKey = (String, String);
+
+/// `FILTER` text for the keys at or after `from` and at or before `to`.
+fn key_range(from: Option<&RecordKey>, to: Option<&RecordKey>, strict_from: bool) -> String {
+    let mut parts = Vec::new();
+    if let Some((s, h)) = from {
+        let (s, h) = (sparql_string(s), sparql_string(h));
+        let op = if strict_from { ">" } else { ">=" };
+        parts.push(format!("(STR(?s) > {s} || (STR(?s) = {s} && ?h {op} {h}))"));
+    }
+    if let Some((s, h)) = to {
+        let (s, h) = (sparql_string(s), sparql_string(h));
+        parts.push(format!("(STR(?s) < {s} || (STR(?s) = {s} && ?h <= {h}))"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" FILTER({})", parts.join(" && "))
+    }
+}
+
+/// Every statement of `graph` with `predicate`, read in as few queries as the bytes need.
+///
+/// First the keys and sizes are read (short lines, [`RECORD_SIZING_LINES`] a read, resuming
+/// after the last key, never at an offset). Then the statements are grouped into ranges that
+/// fit [`RECORD_PAGE_BYTES`] by the sizes they have, and each range is read once. So the
+/// number of queries follows the bytes the record holds, not how many statements it has, and
+/// every query that filters and sorts the predicate returns a full page.
+async fn read_paged(inv: &Invocation<'_>, graph: &str, predicate: &str) -> Result<Vec<Triple>> {
+    let mut sizes: Vec<(RecordKey, usize)> = Vec::new();
+    let mut after: Option<RecordKey> = None;
     loop {
-        let key = format!("SUBSTR(STR(?o), 1, {RECORD_KEY_CHARS})");
-        let filter = match &after {
-            None => String::new(),
-            Some((s, o)) => {
-                let (s, o) = (sparql_string(s), sparql_string(o));
-                format!(" FILTER(STR(?s) > {s} || (STR(?s) = {s} && {key} > {o}))")
-            }
-        };
+        let filter = key_range(after.as_ref(), None, true);
         let query = format!(
-            "CONSTRUCT {{ ?s <{predicate}> ?o }} WHERE {{ ?s <{predicate}> ?o{filter} }} \
-             ORDER BY STR(?s) {key} LIMIT {page}"
+            "CONSTRUCT {{ ?s <{predicate}> ?x }} WHERE {{ ?s <{predicate}> ?o \
+             BIND(SHA256(STR(?o)) AS ?h) BIND(CONCAT(?h, \" \", STR(STRLEN(STR(?o)))) AS ?x){filter} }} \
+             ORDER BY STR(?s) ?h LIMIT {RECORD_SIZING_LINES}"
         );
-        let triples = match crate::graph::construct(inv, &[graph.to_string()], &query).await {
-            Ok(t) => t,
-            Err(Error::NotFound(_)) => Vec::new(),
-            Err(Error::Unresolved(_)) => {
-                return Err(Error::NotFound(
-                    "no store answers urn:iki:store:graph-construct in this kernel; a host \
-                     ingests by binding ikigai-store beside this space"
-                        .to_string(),
+        let triples = construct_record(inv, graph, &query).await?;
+        let read = triples.len();
+        let mut batch: Vec<(RecordKey, usize)> = triples
+            .iter()
+            .filter_map(|t| {
+                let NamedOrBlankNode::NamedNode(s) = &t.subject else {
+                    return None;
+                };
+                let Term::Literal(l) = &t.object else {
+                    return None;
+                };
+                let (hash, chars) = l.value().split_once(' ')?;
+                Some((
+                    (s.as_str().to_string(), hash.to_string()),
+                    // A character is at most four bytes, two on the way to the answer's
+                    // escapes at the most, and the page is half the answer's bound.
+                    chars.parse::<usize>().ok()? * 2 + s.as_str().len() + 128,
                 ))
-            }
-            Err(e) => return Err(e),
-        };
-        let last = triples.len() < page;
-        after = triples.iter().map(record_key).max();
-        out.extend(triples);
-        if last || after.is_none() {
+            })
+            .collect();
+        batch.sort();
+        after = batch.last().map(|(k, _)| k.clone());
+        sizes.extend(batch);
+        if read < RECORD_SIZING_LINES || after.is_none() {
             break;
         }
+    }
+    // Ranges of whole statements, each under the page's bytes (a lone long one is its own).
+    let mut ranges: Vec<(&RecordKey, &RecordKey)> = Vec::new();
+    let mut start = 0;
+    let mut bytes = 0;
+    for (i, (_, size)) in sizes.iter().enumerate() {
+        if i > start && bytes + size > RECORD_PAGE_BYTES {
+            ranges.push((&sizes[start].0, &sizes[i - 1].0));
+            start = i;
+            bytes = 0;
+        }
+        bytes += size;
+    }
+    if start < sizes.len() {
+        ranges.push((&sizes[start].0, &sizes[sizes.len() - 1].0));
+    }
+    let whole = ranges.len() == 1;
+    let mut out = Vec::new();
+    for (from, to) in ranges {
+        let filter = if whole {
+            String::new()
+        } else {
+            key_range(Some(from), Some(to), false)
+        };
+        let query = format!(
+            "CONSTRUCT {{ ?s <{predicate}> ?o }} WHERE {{ ?s <{predicate}> ?o \
+             BIND(SHA256(STR(?o)) AS ?h){filter} }}"
+        );
+        out.extend(construct_record(inv, graph, &query).await?);
     }
     Ok(out)
 }
@@ -922,13 +973,13 @@ async fn read_record(
     record: &str,
 ) -> Result<(BTreeMap<String, Recorded>, BTreeSet<String>)> {
     let mut out: BTreeMap<String, Recorded> = BTreeMap::new();
-    let modes = read_paged(inv, record, MODE, RECORD_PAGE_LINES)
+    let modes = read_paged(inv, record, MODE)
         .await?
         .iter()
         .map(|t| t.to_string())
         .collect();
-    let revisions = read_paged(inv, record, REVISION, RECORD_PAGE_LINES).await?;
-    let chunks = read_paged(inv, record, STATEMENTS, RECORD_PAGE_LINES).await?;
+    let revisions = read_paged(inv, record, REVISION).await?;
+    let chunks = read_paged(inv, record, STATEMENTS).await?;
     for t in revisions.iter().chain(&chunks) {
         let (NamedOrBlankNode::NamedNode(s), Term::Literal(l)) = (&t.subject, &t.object) else {
             continue;
@@ -1225,13 +1276,18 @@ impl Endpoint for IngestEndpoint {
         } else {
             "documents"
         };
+        let statement_noun = if too_long == 1 {
+            "statement"
+        } else {
+            "statements"
+        };
         let body = format!(
             "ingest {source}: {documents} {noun} into {graph}, mode {}\n\
              added {added}, replaced {replaced}, removed {removed}, unchanged {unchanged}\n\
              statements inserted {}, deleted {}\n\
              left out {left_out}: a document whose name holds a comma cannot be lifted\n\
-             left out {too_long} statements: each longer than the {RECORD_LINE_BYTES} bytes one \
-             update holds\n",
+             left out {too_long} {statement_noun}: each, as the record writes it, is longer than \
+             the {RECORD_LINE_BYTES} bytes this crate puts in one update\n",
             config.mode_name(),
             inserted.len(),
             deleted.len()

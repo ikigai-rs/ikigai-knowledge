@@ -331,8 +331,14 @@ sink   urn:knowledge:graph:source:notes
   added 0, replaced 1, removed 0, unchanged 2
   statements inserted 2, deleted 2
   left out 0: a document whose name holds a comma cannot be lifted
-  left out 0 statements: each longer than the 524288 bytes one update holds
+  left out 0 statements: each, as the record writes it, is longer than the 524288 bytes this crate puts in one update
   ```
+
+  The last two lines are on every answer. The fifth counts a statement whose record line (the
+  statement as N-Triples, written into the record with each `"` and `\` doubled) is longer
+  than the 524,288 bytes (`UPDATE_BYTES`) this crate puts in one update: it is left out of the
+  graph, never cut, and the sentence says what was measured, which is the record line, not the
+  statement. One such statement reads "left out 1 statement".
 
   Only `Sink` runs ingest: `Source`, `Exists`, `Delete` and every other verb on that name are
   refused `Unsupported` before anything is read, and a `Sink` with `content=` is refused
@@ -340,7 +346,12 @@ sink   urn:knowledge:graph:source:notes
 
   It writes through `urn:iki:store:graph-update` only, in updates of at most 512 KiB
   (`UPDATE_BYTES`, under the store's 1 MiB bound on SPARQL text), and reads the record in
-  bounded pages, so 5,000 documents of five statements ingest, and so do their removals
+  pages bounded by the bytes they hold: one read of short sizing lines (a key and a length per
+  statement, 20,000 a read), then each range of statements that fits 8 MiB read once, so a
+  record of 5,000 documents is a handful of queries, not one per few hundred revisions, and a
+  record twice as big costs about twice as much. A statement's key is its subject and the
+  SHA-256 of its whole literal, so two literals that share their opening characters still
+  have two keys. So 5,000 documents of five statements ingest, and so do their removals
   (`tests/ingest_scale.rs`). The order lets the next ingest repair a run stopped at any
   update: the record first names each changed document's old and new statements as pending,
   then the documents' graph is written, then the record settles each document at its revision

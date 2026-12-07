@@ -106,12 +106,15 @@ fn host(tag: &str) -> Host {
 /// A document whose id starts with `big` pads each statement to 100 KiB, so one step of the
 /// write order spans several updates and a stop can land inside it.
 fn document(id: &str, version: usize) -> String {
-    let pad = if id.starts_with("big") {
+    let pad = if id.starts_with("wide") {
+        "w".repeat(60 * 1000)
+    } else if id.starts_with("big") {
         "x".repeat(100 * 1024)
     } else {
         String::new()
     };
-    (0..5)
+    let count = if id.starts_with("wide") { 12 } else { 5 };
+    (0..count)
         .map(|n| {
             format!(
                 "<urn:test:doc:{id}> <urn:test:p{n}> \"{id} statement {n} v{version}{pad}\" .\n"
@@ -432,7 +435,7 @@ fn a_record_of_long_statements_is_read_in_pages_and_one_too_long_is_left_out() {
         "{first}"
     );
     assert!(
-        first.contains("left out 1 statements: each longer than the 524288 bytes one update holds"),
+        first.contains("left out 1 statement: each, as the record writes it, is longer than the 524288 bytes this crate puts in one update"),
         "{first}"
     );
     let again = ingest(&h).expect("the record is read back");
@@ -440,4 +443,68 @@ fn a_record_of_long_statements_is_read_in_pages_and_one_too_long_is_left_out() {
         again.contains("unchanged 46") && again.contains("inserted 0, deleted 0"),
         "{again}"
     );
+}
+
+/// Review 3, run 1: a settled revision states a digest of its statements, and a record that a
+/// stop left short of some of them reads as pending. One document of 12 statements of 60 KB
+/// is changed, the run is stopped at each of its updates in turn, the file goes back to what
+/// it was, and one clean run must make the graph the file: if a settled revision's digest
+/// were never checked, the stop that leaves the new revision settled over missing chunks would
+/// read as settled, and the clean run would insert only some of the 12.
+#[test]
+fn a_stopped_run_over_a_wide_document_then_a_reverted_file_is_repaired_by_one_clean_run() {
+    let changing = || {
+        let h = host("ingest-wide");
+        put(&h, "wide.ttl", 0);
+        ingest(&h).unwrap();
+        put(&h, "wide.ttl", 1);
+        h
+    };
+    let total = {
+        let h = changing();
+        let before = h.calls.load(Ordering::SeqCst);
+        ingest(&h).unwrap();
+        h.calls.load(Ordering::SeqCst) - before
+    };
+    assert!(total >= 4, "the document spans several updates: {total}");
+    for stop in 1..=total {
+        let h = changing();
+        h.fail_at
+            .store(h.calls.load(Ordering::SeqCst) + stop, Ordering::SeqCst);
+        ingest(&h).unwrap_err();
+        h.fail_at.store(0, Ordering::SeqCst);
+        put(&h, "wide.ttl", 0);
+        ingest(&h).unwrap();
+        assert_eq!(
+            stored(&h, &source_graph("docs")),
+            expected(&[("wide.ttl".to_string(), 0)]),
+            "stop at update {stop} of {total}, then the file reverted"
+        );
+    }
+}
+
+/// How the record read grows with the documents: the time of a no-change ingest at 2,500 and
+/// at 5,000 documents, printed. Run with
+/// `cargo test --test ingest_scale -- --ignored --nocapture record_read_time`.
+#[test]
+#[ignore]
+fn record_read_time_follows_the_documents() {
+    for count in [2_500, 5_000] {
+        let h = host("ingest-time");
+        for n in 0..count {
+            std::fs::write(
+                h.scratch.knowledge().join(format!("docs/d{n:04}.ttl")),
+                document(&format!("d{n:04}.ttl"), 0),
+            )
+            .unwrap();
+        }
+        ingest(&h).unwrap();
+        let started = std::time::Instant::now();
+        let again = ingest(&h).unwrap();
+        println!(
+            "{count} documents: a no-change ingest took {:?}",
+            started.elapsed()
+        );
+        assert!(again.contains(&format!("unchanged {count}")), "{again}");
+    }
 }
