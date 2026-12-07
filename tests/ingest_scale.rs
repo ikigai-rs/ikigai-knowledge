@@ -508,3 +508,79 @@ fn record_read_time_follows_the_documents() {
         assert!(again.contains(&format!("unchanged {count}")), "{again}");
     }
 }
+
+/// Review 5, run 1: a statement of mostly quotes doubles twice on its way into the record (`"`
+/// is `\"` in the file and `\\\"` in the record's literal), so the cut falls by its record
+/// line. 120,000 quotes, a 240,032-byte line in the file, is kept; 140,000, 280,032 bytes, is
+/// left out and counted.
+#[test]
+fn a_statement_of_quotes_is_kept_or_left_out_by_its_record_line() {
+    let h = host("ingest-quotes");
+    let line = |p: &str, quotes: usize| {
+        format!(
+            "<urn:test:doc:q> <urn:test:{p}> \"{}\" .\n",
+            "\\\"".repeat(quotes)
+        )
+    };
+    let (kept, over) = (line("p", 120_000), line("q", 140_000));
+    assert_eq!((kept.len(), over.len()), (240_032 + 3, 280_032 + 3));
+    std::fs::write(
+        h.scratch.knowledge().join("docs/q.ttl"),
+        format!("{kept}{over}"),
+    )
+    .unwrap();
+    let first = ingest(&h).expect("ingest");
+    assert!(
+        first.contains("statements inserted 1, deleted 0")
+            && first.contains("left out 1 statement:"),
+        "{first}"
+    );
+    assert_eq!(
+        stored(&h, &source_graph("docs")),
+        vec![kept.trim_end().to_string()]
+    );
+}
+
+/// Review 5, run 2: a document's statements are split across record literals of at most
+/// 64 KiB, never written as one: twelve statements of 60 KB are twelve literals, each under
+/// one update's bound.
+#[test]
+fn a_documents_statements_are_chunked_in_the_record() {
+    let h = host("ingest-chunked");
+    put(&h, "wide.ttl", 0);
+    ingest(&h).unwrap();
+    let chunks: Vec<String> = stored(&h, &record_graph("docs"))
+        .into_iter()
+        .filter(|l| l.contains("<https://ikigai-rs.dev/ns/knowledge#statements>"))
+        .collect();
+    assert_eq!(chunks.len(), 12, "one literal a statement");
+    assert!(
+        chunks.iter().all(|l| l.len() < 70 * 1024),
+        "a literal past 64 KiB"
+    );
+}
+
+/// Review 5, run 1: the record's sizing read has a byte bound only while every name is short,
+/// so a document named by more than 512 bytes refuses the ingest, in words, before anything
+/// is written.
+#[test]
+fn a_document_name_past_the_records_bound_refuses_the_ingest_in_words() {
+    let h = host("ingest-long-name");
+    let dir = h
+        .scratch
+        .knowledge()
+        .join(format!("docs/{}/{}", "a".repeat(200), "b".repeat(200)));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("{}.ttl", "c".repeat(100))),
+        "<urn:test:doc:long> <urn:test:p> \"long\" .\n",
+    )
+    .unwrap();
+    let err = ingest(&h).unwrap_err();
+    assert!(
+        matches!(&err, Error::Endpoint(why) if why.contains("more than the 512 the record holds of one name: nothing was written")),
+        "{err:?}"
+    );
+    assert!(stored(&h, &source_graph("docs")).is_empty());
+    assert!(stored(&h, &record_graph("docs")).is_empty());
+}

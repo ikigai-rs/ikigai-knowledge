@@ -35,6 +35,7 @@
 //! measurement behind the choice (`tests/ingest_measure.rs`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use ikigai_core::{
@@ -794,6 +795,25 @@ const RECORD_LINE_BYTES: usize = UPDATE_BYTES;
 /// How many `(subject, hash, length)` entries one sizing read takes: each is a short line, so
 /// 20,000 of them are well under one answer, and 5,000 documents are one read.
 const RECORD_SIZING_LINES: usize = 20_000;
+/// The most bytes of a document's name ingest records. A sizing line is its subject and about
+/// 140 bytes more, so [`RECORD_SIZING_LINES`] of them stay under 13 MiB, inside the store's
+/// 16 MiB answer; a longer name refuses the ingest, in words, before anything is written.
+pub(crate) const RECORD_NAME_BYTES: usize = 512;
+
+/// What a record read uses: [`RECORD_SIZING_LINES`] and [`RECORD_PAGE_BYTES`] unless
+/// [`narrow_record_reads`] lowered them.
+static SIZING_LINES: AtomicUsize = AtomicUsize::new(RECORD_SIZING_LINES);
+static PAGE_BYTES: AtomicUsize = AtomicUsize::new(RECORD_PAGE_BYTES);
+
+/// Read the record in smaller pieces than the defaults, for the whole process: at most `lines`
+/// sizing lines a read and `bytes` a range. Only ever lowers them (each is clamped to between 1
+/// and its default), so no read can grow past the store's bound; a test uses it to run the
+/// paths a 5,000-document record takes without writing one.
+#[doc(hidden)]
+pub fn narrow_record_reads(lines: usize, bytes: usize) {
+    SIZING_LINES.store(lines.clamp(1, RECORD_SIZING_LINES), Ordering::SeqCst);
+    PAGE_BYTES.store(bytes.clamp(1, RECORD_PAGE_BYTES), Ordering::SeqCst);
+}
 
 /// The record's statements about `alias` at `revision` stating `statements`.
 fn record_lines(alias: &str, revision: &str, statements: &BTreeSet<String>) -> BTreeSet<String> {
@@ -837,20 +857,12 @@ fn record_lines(alias: &str, revision: &str, statements: &BTreeSet<String>) -> B
     out
 }
 
-/// A SPARQL string literal holding `text`.
+/// A SPARQL string literal holding `text`: the kernel's shared Turtle escaper,
+/// `ikigai_core::turtle_literal`. Turtle's `STRING_LITERAL_QUOTE` and SPARQL's
+/// `STRING_LITERAL2` take the same escapes for `\\`, `"`, LF and CR, and leave every other
+/// character as it is, so the one escaper serves both; ikigai-rdf and ikigai-sparql export none.
 fn sparql_string(text: &str) -> String {
-    let mut out = String::from("\"");
-    for c in text.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    ikigai_core::turtle_literal(text)
 }
 
 /// `construct` on the record graph, an empty answer when the graph has no statements yet.
@@ -898,6 +910,8 @@ fn key_range(from: Option<&RecordKey>, to: Option<&RecordKey>, strict_from: bool
 /// number of queries follows the bytes the record holds, not how many statements it has, and
 /// every query that filters and sorts the predicate returns a full page.
 async fn read_paged(inv: &Invocation<'_>, graph: &str, predicate: &str) -> Result<Vec<Triple>> {
+    let sizing_lines = SIZING_LINES.load(Ordering::SeqCst);
+    let page_bytes = PAGE_BYTES.load(Ordering::SeqCst);
     let mut sizes: Vec<(RecordKey, usize)> = Vec::new();
     let mut after: Option<RecordKey> = None;
     loop {
@@ -905,7 +919,7 @@ async fn read_paged(inv: &Invocation<'_>, graph: &str, predicate: &str) -> Resul
         let query = format!(
             "CONSTRUCT {{ ?s <{predicate}> ?x }} WHERE {{ ?s <{predicate}> ?o \
              BIND(SHA256(STR(?o)) AS ?h) BIND(CONCAT(?h, \" \", STR(STRLEN(STR(?o)))) AS ?x){filter} }} \
-             ORDER BY STR(?s) ?h LIMIT {RECORD_SIZING_LINES}"
+             ORDER BY STR(?s) ?h LIMIT {sizing_lines}"
         );
         let triples = construct_record(inv, graph, &query).await?;
         let read = triples.len();
@@ -930,7 +944,7 @@ async fn read_paged(inv: &Invocation<'_>, graph: &str, predicate: &str) -> Resul
         batch.sort();
         after = batch.last().map(|(k, _)| k.clone());
         sizes.extend(batch);
-        if read < RECORD_SIZING_LINES || after.is_none() {
+        if read < sizing_lines || after.is_none() {
             break;
         }
     }
@@ -939,7 +953,7 @@ async fn read_paged(inv: &Invocation<'_>, graph: &str, predicate: &str) -> Resul
     let mut start = 0;
     let mut bytes = 0;
     for (i, (_, size)) in sizes.iter().enumerate() {
-        if i > start && bytes + size > RECORD_PAGE_BYTES {
+        if i > start && bytes + size > page_bytes {
             ranges.push((&sizes[start].0, &sizes[i - 1].0));
             start = i;
             bytes = 0;
@@ -1075,6 +1089,16 @@ impl Endpoint for IngestEndpoint {
                     .to_string(),
             });
         }
+        // Ingest declares no argument: one it was sent is refused, never ignored.
+        if let Some(name) = inv.request.args.keys().next() {
+            return Err(Error::InvalidArgument {
+                name: name.to_string(),
+                detail: format!(
+                    "ingest takes no argument, and was sent `{name}`: nothing was read or \
+                     written; send the Sink with no arguments"
+                ),
+            });
+        }
         let source = inv
             .bindings
             .get("s")
@@ -1128,6 +1152,15 @@ impl Endpoint for IngestEndpoint {
         let mut too_long = 0;
         for id in &ids {
             let alias = document_iri(source, id);
+            // A name past the record's bound refuses the ingest, before anything is written.
+            if alias.len() > RECORD_NAME_BYTES {
+                return Err(Error::Endpoint(format!(
+                    "the document `{id}` of the source `{source}` is named by {} bytes, more \
+                     than the {RECORD_NAME_BYTES} the record holds of one name: nothing was \
+                     written; shorten its path or leave it out with knowledge:include",
+                    alias.len()
+                )));
+            }
             // A name no sub-request can carry is left out, read by nothing, and counted.
             if carried(&alias).is_err() {
                 left_out += 1;
@@ -1308,7 +1341,15 @@ impl Endpoint for IngestEndpoint {
                  Each document's revision and statements are recorded in \
                  urn:knowledge:record:source:{s}. Running it twice changes nothing. Never \
                  writes a file: the declaration's knowledge:mode is answered, and enforced by \
-                 whatever writes. Answers what it did as counts, text/plain. Takes \
+                 whatever writes. Answers what it did as counts, text/plain, in five lines: \
+                 the documents, graph and mode; added, replaced, removed and unchanged \
+                 documents; statements inserted and deleted; documents left out because their \
+                 name holds a comma; and statements left out because their record line is \
+                 longer than one update (512 KiB). Refused, before anything is written: any \
+                 verb but Sink (unsupported), a Sink with content or any other argument, a \
+                 caller missing a grant below, a declaration with no knowledge:documentBase, \
+                 more than 10000 documents, a document name longer than 512 bytes, a lift past \
+                 10000 statements or with a blank node. Takes \
                  urn:cap:knowledge:read:source:name:{s}, \
                  urn:cap:store:write:graph:<both graphs>, \
                  urn:cap:store:read:graph:<the record>, and what each lift takes.",

@@ -740,6 +740,54 @@ fn a_document_name_with_a_comma_is_left_out_and_reads_no_second_resource() {
     .unwrap_err();
     assert!(matches!(err, Error::InvalidArgument { .. }), "{err:?}");
     assert_eq!(secret.load(Ordering::SeqCst), 0);
+    // Review 5, run 2: the chunk list lifts the document too, and is refused the same way.
+    // Without the comma guard in the lift itself, the mapping's CONSTRUCT would name the
+    // structure's graph and `urn:test:secret.txt`, and read the second resource.
+    write(
+        &scratch,
+        "chunking/prose.ttl",
+        "<> <https://ikigai-rs.dev/ns/knowledge#maxCharacters> 1000 .\n",
+    );
+    let err = issue(
+        &kernel,
+        request(
+            Verb::Source,
+            &format!(
+                "{CHUNK_PREFIX}{}:chunking:prose",
+                document_iri("notes", "a.txt,urn:test:secret.txt")
+            ),
+            &[],
+        ),
+        &Capability::root(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument { .. }), "{err:?}");
+    assert_eq!(
+        secret.load(Ordering::SeqCst),
+        0,
+        "the chunk list read the second resource"
+    );
+}
+
+/// Review 5, run 2: ingest declares no argument, so a Sink sent one is refused in words and
+/// nothing is lifted or written.
+#[test]
+fn a_sink_with_an_undeclared_argument_is_refused_and_writes_nothing() {
+    let h = host("ingest-undeclared");
+    let request = Request::new(
+        Verb::Sink,
+        Iri::parse(source_graph("notes")).expect("an IRI"),
+    )
+    .with_arg("in", ikigai_core::ArgRef::Inline(b"x".to_vec()));
+    let err = issue(&h.kernel, request, &caller(&h, &[])).unwrap_err();
+    assert!(
+        matches!(&err, Error::InvalidArgument { name, detail }
+            if name == "in" && detail.contains("ingest takes no argument")),
+        "{err:?}"
+    );
+    assert_eq!(h.lifts.load(Ordering::SeqCst), 0, "nothing was lifted");
+    assert!(stored(&h, &source_graph("notes")).is_empty());
+    assert!(stored(&h, &record_graph("notes")).is_empty());
 }
 
 // ------------------------------------------- deep RDF is refused, never parsed (reviews 1, 2)

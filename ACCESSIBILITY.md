@@ -182,7 +182,9 @@ words, the tests pin those lines exactly, and this file says what has not been t
   was written); no SPARQL engine, lift or store in the kernel (`NotFound` saying what the host
   binds); any verb but `Sink` on the source graph (`Unsupported`, saying only Sink runs
   ingest); a `Sink` with `content=` (`InvalidArgument` naming `content`, saying ingest takes
-  none); a document name with a comma (`InvalidArgument`, saying a SPARQL engine reads it as
+  none); a `Sink` with any other argument (`InvalidArgument` naming it, saying ingest takes no
+  argument and nothing was read or written); a document name longer than 512 bytes (refused,
+  naming its length and the bound, saying nothing was written); a document name with a comma (`InvalidArgument`, saying a SPARQL engine reads it as
   two graphs and to rename the document); RDF, a declaration included, past 8 MiB or nesting
   triple terms past 64 (refused, saying it
   was refused, not cut, or refused before any parse).
@@ -336,6 +338,7 @@ and before any conformance claim.
 | 2026-12-06 | Ingest's fourth line (documents left out), and refusals of a verb but Sink, of `content=`, of a name with a comma and of deep or large RDF (ledger #4800, review 1) | `tests/lift.rs` and `tests/ingest_scale.rs` |
 | 2026-12-06 | Ingest's fifth line (statements left out for length) (ledger #4800, review 2 part B) | `tests/lift.rs` pins the exact five lines; `tests/ingest_scale.rs` pins the count of one |
 | 2026-12-06 | The fifth line's sentence says what is measured (the record line), and says "statement" for one (ledger #4800, review 3) | `tests/lift.rs` and `tests/ingest_scale.rs` pin the words |
+| 2026-12-07 | Ingest's refusals of an undeclared argument and of a document name longer than 512 bytes, and its self-description naming all five answer lines and its refusals (ledger #4800, review 5) | `tests/lift.rs`: `a_sink_with_an_undeclared_argument_is_refused_and_writes_nothing`; `tests/ingest_scale.rs`: `a_document_name_past_the_records_bound_refuses_the_ingest_in_words` |
 | 2026-12-06 | A document's lift and structure, ingest's three lines and their refusals (ledger #4800) | `tests/lift.rs` and the conformance walk over eighteen endpoints |
 
 ## References
