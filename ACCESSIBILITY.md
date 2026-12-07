@@ -20,7 +20,7 @@ Adapted from the [ACCESSIBILITY.md template](https://github.com/mgifford/ACCESSI
 | Private channel | [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-knowledge/security/advisories/new), for anything security-sensitive |
 | Target | WCAG 2.2 Level AA, for any page or terminal that presents this output |
 | Status | Evaluation in progress. No conformance claim. |
-| Last reviewed | 2026-11-27 |
+| Last reviewed | 2026-12-06 |
 | Next review | when an endpoint, a face or an error sentence is added or changed |
 
 ## Commitment
@@ -160,6 +160,47 @@ words, the tests pin those lines exactly, and this file says what has not been t
   a host that keeps no verdicts (`Unavailable` saying how a host binds a store), a retraction with nothing in effect (`Conflict`), an unknown decision
   (`InvalidArgument` naming `decision` and the four), and a verdict nobody wrote (`NotFound`
   saying no person has judged it).
+- **A document's lift and structure** (`urn:knowledge:lift:document:{d}`,
+  `urn:knowledge:structure:document:{d}`): Turtle by default (the lift) and N-Triples, for
+  programs; people read them in an editor or through a client.
+- **Ingest's answer** (a `Sink` on `urn:knowledge:graph:source:{s}`, `text/plain`): five
+  lines, `ingest {s}: {n} document(s) into {graph}, mode {Mirror|Seed|Read}`, then
+  `added {n}, replaced {n}, removed {n}, unchanged {n}`, then
+  `statements inserted {n}, deleted {n}`, then
+  `left out {n}: {n} whose name holds a comma, {n} that could not be lifted`, then
+  `left out {n} statement(s) among the documents lifted in this run: each, as the record writes it, is longer than the 524288 bytes this crate puts in one update`
+  (`statement` for one). A second ingest with nothing changed answers the same five lines with
+  every count but `unchanged` at 0.
+- **Their refusals**: a document that is not a source's (`InvalidArgument` naming `d`); a
+  document of a source that declares no lift and is not RDF (`NotFound` saying the source
+  declares no lift and naming the type it is served as); a lift or mapping the caller may not
+  use (`Denied`, from the kernel, before the document is read); a structure (the lift's
+  answer, before any mapping) past 10000 statements (refused, naming the structure and its
+  count, saying it was refused, not cut, and to have the lift answer less or split the
+  document); a mapping whose output passes 10000 statements (refused, naming the mapping and
+  the count, saying it was refused, not cut, and to narrow the mapping); a SPARQL engine's own
+  refusal of a mapping's answer for its rows or bytes (an `Endpoint` refusal saying the engine
+  refused to run the mapping, giving the engine's words, and saying the whole ingest is refused
+  with nothing written; a mapping that does not parse is the engine's own syntax sentence,
+  an `Endpoint` refusal too); a glob longer than 1024 bytes (refused with the declaration,
+  naming the term and the length, and quoting only its first 64 characters); a
+  declaration that states a new term twice or with the wrong kind of value, or an include that
+  is not a glob (refused naming the file and the term); a caller without a grant ingest takes
+  (`Denied` naming every scope missing); a lift with a blank node, a source past 10000
+  documents, or a directory more than 32 below the base (refused, naming the directory and
+  its depth, saying nothing was written and to move its files nearer the base); no SPARQL engine,
+  lift or store in the kernel (`NotFound` saying what the host
+  binds); any verb but `Sink` on the source graph (`Unsupported`, saying only Sink runs
+  ingest); a `Sink` with non-empty `content=` (`InvalidArgument` naming `content`, saying ingest
+  takes none; an empty one, as the HTTP door always sends, is none, and the door's own
+  `received`, `client`, `principal`, `content-type` and `as` are ignored); a `Sink` with any other
+  argument (`InvalidArgument` naming it, saying ingest takes no
+  argument and nothing was read or written); a document name longer than 512 bytes (refused,
+  naming its length and the bound, saying nothing was written); a document name with a comma
+  (`InvalidArgument`, saying a SPARQL engine reads it as
+  two graphs and to rename the document); RDF, a declaration included, past 8 MiB or nesting
+  triple terms past 64 (refused, saying it
+  was refused, not cut, or refused before any parse).
 - **Self-description**: the endpoint's title, summary and argument summary, which a catalog, an
   MCP tool list or a person reading Meta sees.
 
@@ -204,6 +245,7 @@ The tests run on every pull request in CI and gate merge.
 | The decision trail's lines and refusal kinds | Pass | `tests/trail.rs` (13 tests): the text face's exact lines for a mixed draft, an abstention and a topic that links to nothing; the Web Annotation statements; a control character in a claim never reaching the face; the `topic` and `as` refusals, the no-model sentence, and the `Denied` naming `urn:cap:llm:use:` for a caller with no model grant; `cargo test` | each line's words and order, the counts in a number and a word that agree, the refusal kind and argument | how a client shows the lines; whether a model's sentence is clear when heard |
 | Blank nodes, trail annotation identity and literal quotes | Pass | `tests/ledger.rs` and `tests/trail.rs`; `cargo test` | graph statements omit blank terms; Turtle annotation IRIs are stable for the same topic and claim, distinguish changed ones, and preserve quoted punctuation and character offsets | how a client presents RDF or reads it aloud |
 | The draft's and the verdict's lines and refusal kinds | Pass | `tests/draft.rs` (14 tests): the draft's first line, its provisional sentence, `inferred` before each statement and the removed count; the verdict's first line for holds, orphaned (changed and gone) and retracted, the judged passage line, the accepted statements, the note, the history count; the `Denied` sentences for a model, an undeclared principal, a capability naming nobody and root; the `Conflict` for an unknown digest and for a lost race; the refusal of a note with a control character; `cargo test`, rustc 1.100.0 and 1.88 | each line's words, the counts in a number and a word that agree, the refusal kind and argument | how a client shows the lines; whether a model's literal is clear when heard |
+| The lift's and ingest's faces and refusal kinds | Pass | `tests/lift.rs` (12 tests): ingest's exact three lines for a first and a second ingest, its counts after a changed and a removed document; the `NotFound` sentence for a document of a source that declares no lift; the `Denied` for a caller without the lift's, the mapping's, the source's or a store graph's scope, the last naming the scope; the cap's refusal saying it was refused, not cut; `cargo test`, rustc 1.100.1 | each line's words, the counts, the refusal kind and the words it must contain | how a client shows the lines; whether the sentences are clear when heard |
 | Self-description is well formed | Pass | `tests/conformance.rs`, ikigai-conformance 0.14.0 (ARGSPECS, VALIDATE, OUTPUTS among its checks) | a title, a summary, every argument described and typed | whether the summary is clear when heard |
 | Automated WCAG checker (for example axe) | Blocked | this crate emits no HTML, so there is no page here to run one on | | |
 | Screen reader reading the text face and the refusals | Blocked | no screen reader has been used on this output | | |
@@ -306,6 +348,18 @@ and before any conformance claim.
 | 2026-11-25 | The prompt, the ontology, the draft's and the verdict's faces and refusals (ledger #3858) | `tests/draft.rs` and the conformance walk over fifteen endpoints |
 | 2026-11-27 | The refusal of a kept revision's text to a caller who may not read its document (ledger #3858) | `tests/draft.rs`: `the_kept_revision_answers_only_its_document_and_only_a_caller_who_may_read_it` |
 | 2026-11-27 | The verdict's `judged passage` line, naming the passage as of its document's revision (ledger #3858) | `tests/draft.rs`: `a_verdict_cites_the_passage_as_of_the_revision_the_person_judged` |
+| 2026-12-06 | Ingest's fourth line (documents left out), and refusals of a verb but Sink, of `content=`, of a name with a comma and of deep or large RDF (ledger #4800, review 1) | `tests/lift.rs` and `tests/ingest_scale.rs` |
+| 2026-12-06 | Ingest's fifth line (statements left out for length) (ledger #4800, review 2 part B) | `tests/lift.rs` pins the exact five lines; `tests/ingest_scale.rs` pins the count of one |
+| 2026-12-06 | The fifth line's sentence says what is measured (the record line), and says "statement" for one (ledger #4800, review 3) | `tests/lift.rs` and `tests/ingest_scale.rs` pin the words |
+| 2026-12-07 | Ingest's refusals of an undeclared argument and of a document name longer than 512 bytes, and its self-description naming all five answer lines and its refusals (ledger #4800, review 5) | `tests/lift.rs`: `a_sink_with_an_undeclared_argument_is_refused_and_writes_nothing`; `tests/ingest_scale.rs`: `a_document_name_past_the_records_bound_refuses_the_ingest_in_words` |
+| 2026-12-06 | A document's lift and structure, ingest's three lines and their refusals (ledger #4800) | `tests/lift.rs` and the conformance walk over eighteen endpoints |
+| 2026-12-07 | Ingest's self-description naming both listing refusals, a `documentBase` not ending in `/` and what the fifth line counts; the refusal of a URI with no last segment (ledger #4800, review 9 run E) | Pass: `tests/lift.rs`: `the_ingest_self_description_names_its_listing_refusals_and_what_it_counts`, `a_listed_uri_with_no_last_segment_refuses_the_ingest` |
+| 2026-12-07 | The fifth line's words "among the documents lifted in this run" (ledger #4800, review 9 run C) | Pass: `tests/lift.rs` pins the exact lines; `tests/ingest_scale.rs`: `a_record_of_long_statements_is_read_in_pages_and_one_too_long_is_left_out` pins 0 on a no-change ingest |
+| 2026-12-07 | Ingest's two listing refusals ("the listing of <…> changed while it was read: N names and M URIs; ingest again", and a name with no last segment), and a no-change ingest, which calls no lift and runs (ledger #4800, review 7) | `tests/lift.rs`: `listings_of_different_lengths_refuse_the_ingest`, `a_no_change_ingest_does_not_call_the_lift` |
+| 2026-12-07 | Two statement caps, each in its own sentence (the structure's and the mapping's), the engine's byte or row refusal passed on in its own words, a directory more than 32 below the base, and an include that is not a glob (ledger #4800, review 10 run 3) | Pass: `tests/lift.rs`: `a_structure_past_its_cap_is_refused_in_its_own_words_whatever_the_mapping_makes`, `a_mappings_answer_refused_for_its_bytes_is_not_called_a_statement_count`, `a_mappings_output_past_the_cap_is_refused_in_words`, `a_directory_past_the_walks_depth_refuses_the_ingest_in_words`, `a_declaration_with_a_glob_that_does_not_parse_is_refused_in_words` |
+| 2026-12-07 | Ingest's fourth line now reads `left out {n}: {n} whose name holds a comma, {n} that could not be lifted`, and its self-description says a document that cannot be lifted is left out and lifted again next time (ledger #4800, review 10 run 3 item 8) | Pass: `tests/lift.rs`: `a_document_that_cannot_be_lifted_is_left_out_and_counted_and_the_rest_lands`, `a_bad_turtle_document_of_a_source_with_no_lift_is_left_out_and_counted`, and the exact lines in `ingest_lifts_each_included_document_and_a_second_ingest_does_nothing` |
+| 2026-12-07 | The engine's refusal of a mapped answer is an `Endpoint` refusal in this crate's words; a glob past 1024 bytes is refused; ingest's self-description lists what it leaves out as left out (ledger #4800) | `tests/lift.rs`: `an_engine_refusal_of_a_mapped_answer_refuses_the_ingest_with_a_kind_true_for_its_caller`, `a_glob_past_the_bound_matches_nothing_and_refuses_a_declaration`, the self-description test |
+| 2026-12-07 | A glob past 1024 bytes is quoted by its first 64 characters in the refusal; ingest's self-description names the engine's refusal; a mapping that does not parse refuses with the engine's syntax sentence (ledger #4800, review 12) | `tests/lift.rs`: `a_glob_past_the_bound_is_quoted_cut_in_the_refusal`, `a_mapping_that_does_not_parse_refuses_the_ingest_with_the_engines_syntax_sentence`, the self-description test |
 
 ## References
 

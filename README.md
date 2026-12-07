@@ -25,7 +25,8 @@ only by a person's verdict or a stated rule.
 
 **Status: a scaffold.** These resources exist today: the source declaration; over the work
 ledger, the first source, a corpus's graphs, an entity, a bounded neighborhood and a decision
-trail, the first cited answer; over files, a source's document by its id, a chunking
+trail, the first cited answer; over files, a source's document by its id, its lift and
+mapping as the declaration states them, ingest of a source into the store, a chunking
 rule, a document's passages under it, one passage, a document's revision and a passage as of a
 revision, which a persistent HTTP IRI reaches through ikigai-name; and over a passage, a
 prompt, an ontology, a model's draft and a person's verdict on it. The map below is the
@@ -209,7 +210,7 @@ source urn:knowledge:passage:document:urn:knowledge:file:path:docs/README.md:ran
   `InvalidArgument` naming `end`; one past the text is `NotFound` saying how many characters
   the document has. A missing document or rule is `NotFound` naming it; a rule that does not
   state `maxCharacters` exactly once, as a whole number in range, is refused naming its file.
-- **Golden threads.** Each answer is cached under the threads of the files it read: a passage
+- **Dependencies.** Each answer is cached under the threads of the files it read: a passage
   and a chunk list under the document's file, a chunk list also under the rule's. A changed
   file re-derives only its own passages, and every other document's stay cached
   (`tests/passage.rs` edits one file and shows it); a changed rule re-derives every chunk list
@@ -246,11 +247,241 @@ source urn:knowledge:chunk:document:urn:knowledge:document:source:docs:id:guide/
   declared is `NotFound` naming its file, and one that does not state `knowledge:documentBase`
   exactly once, as an IRI, is refused naming its file. A document the base does not hold is
   `NotFound` naming the alias and the target.
-- **Golden threads.** The alias is cached under the declaration's file and the target's
+- **Dependencies.** The alias is cached under the declaration's file and the target's
   thread. A changed file re-derives only the documents and passages over it
   (`tests/document.rs` edits one file and shows the other stays cached); a changed
   declaration re-derives every document of that source.
 - **Vocabulary.** `knowledge:documentBase` is defined in [`src/vocabulary.ttl`](src/vocabulary.ttl).
+
+### Lifting a source's documents, and ingest
+
+A source that holds documents may also say how they become RDF. Four terms sit beside
+`knowledge:documentBase`, each read from the declaration the same way, and none of them names
+a format: the lift is a resource the host binds, the mapping a query a person writes.
+
+```turtle
+# <config home>/knowledge/source/notes.ttl
+@prefix knowledge: <https://ikigai-rs.dev/ns/knowledge#> .
+<> knowledge:documentBase <urn:knowledge:file:path:notes/> ;
+   knowledge:lift <urn:example:lift> ;                              # answers RDF, given src=
+   knowledge:mapping <urn:knowledge:file:path:mapping/notes.rq> ;   # a SPARQL CONSTRUCT
+   knowledge:include "**/*.txt" ;                                   # a glob over the base
+   knowledge:mode knowledge:Mirror .                                # Mirror, Seed or Read
+```
+
+```text
+source urn:knowledge:lift:document:urn:knowledge:document:source:notes:id:2026/12/06.txt
+source urn:knowledge:structure:document:urn:knowledge:document:source:notes:id:2026/12/06.txt
+sink   urn:knowledge:graph:source:notes
+```
+
+- **Terms.** `knowledge:lift` is the IRI of a resource that answers a document's structure as
+  RDF (Turtle, N-Triples, N-Quads or TriG), given `src=` the document's IRI.
+  `knowledge:mapping` is the IRI of a resource whose text is a SPARQL CONSTRUCT.
+  `knowledge:include` is a glob over the paths under the base, as the `globset` crate reads
+  it with `/` a literal separator: `*`, `?` and `[abc]` (or `[!abc]`) stay within one
+  segment, `**` as a whole segment matches any number of segments (none included), `{a,b}`
+  is either, and `\` escapes the character after it. `?` matches one byte, so it does not
+  match a non-ASCII character (`?.txt` does not match `é.txt`); a name holding a literal `[`,
+  `{` or `\` is matched by escaping it. A match takes time linear in the path, whatever the
+  pattern. A glob it cannot parse (an unclosed `[`, say), or one longer than 1,024 bytes
+  (`glob_matches` answers false for it, without compiling it), is refused, naming the
+  declaration and the term. Several may be stated, and none means every document. `knowledge:mode`
+  is `knowledge:Mirror`, `knowledge:Seed` or `knowledge:Read`;
+  absent means `Read`. Each but `include` is stated at most once, as an IRI; otherwise the
+  declaration is refused naming its file and the term. **A declaration with none of them
+  behaves exactly as before**: the declaration's faces, the document alias and its passages
+  are unchanged (`tests/lift.rs`
+  `a_declaration_from_each_released_version_reads_as_before` holds a declaration as 0.1.0,
+  0.1.1 and 0.1.2 wrote it, and a source of documents as 0.1.2 wrote it, with
+  `documentBase` only, to that).
+- **Structure.** `urn:knowledge:structure:document:{d}` is the lift's own answer for the
+  source's document `{d}`: the lift issued with `src={d}`. With no lift declared, a document
+  that is already RDF is its own structure, and any other is `NotFound`, saying the source
+  declares no lift and naming the type the document is served as. `application/n-triples`.
+- **Lift.** `urn:knowledge:lift:document:{d}` is the structure with the mapping applied: the
+  mapping's text run by `urn:sparql:construct` (ikigai-sparql, which the host binds) over
+  `urn:knowledge:structure:document:{d}`. With no mapping, it is the structure.
+  `text/turtle` by default, `as=application/n-triples`.
+- **Every sub-request is the caller's.** The mapping is read, then the lift issued, both under
+  the CALLER's capability, so a caller without the mapping's scope, or the lift's, is refused
+  with `Denied` before the document is read (`tests/lift.rs` shows the stub lift never ran).
+- **Bounds.** Two statement caps, each refused in its own sentence, saying it was refused,
+  not cut. A document's structure, what its lift answers before any mapping, holds at most
+  10,000 statements; past that the sentence names the structure and says to have the lift
+  answer less or split the document, whatever the mapping would make of it. A document's
+  lift, after its mapping, holds at most 10,000 statements (`LIFT_STATEMENTS`); past that
+  the sentence names the mapping and the count and says to narrow the mapping. The SPARQL
+  engine is asked for at most 8 MiB of answer; when it refuses (for its rows or its bytes),
+  its own sentence is passed on, inside this crate's own, so a byte refusal is never called a
+  count. That refusal reaches the caller as an `Endpoint` refusal that says the engine
+  refused to run the mapping, and it refuses the whole ingest with nothing written: the
+  engine reports a refused bound, a refused clause (SERVICE, for one) and an answer past its
+  bound as `InvalidArgument` on `query`, and those are the ones wrapped; a query that does not
+  parse is an `Endpoint` refusal in the engine's own words ("SPARQL syntax error: …"), passed
+  on unchanged. It offers no typed value that tells an answer past a bound from the rest (its
+  only test reads a word of its sentence). A document whose mapped answer is past the
+  engine's bound is therefore NOT left out like one past 10,000 statements. What the engine
+  would need to offer is a typed refusal for an answer past a bound (a distinct error kind
+  or field). Every RDF
+  answer this crate parses (a lift's, the mapping's, or a document that
+  is already RDF), and every source declaration, is at most 8 MiB (`RDF_BYTES`) and nests
+  RDF 1.2 triple terms (`<<( … )>>`, `<< … >>`) at most 64 deep, counted once per `<<`
+  (`RDF_DEPTH`, ikigai-rdf's `MAX_TURTLE_NESTING`, the same number as ikigai-store's SPARQL
+  nesting bound). ikigai-rdf's `check_turtle_nesting`, the ecosystem's one scan, refuses it in
+  words before any parse, and every parse here stops at the parser's first error, as that
+  scan requires, so no answer can exhaust a parser's stack. Blank-node lists and collections
+  are not counted: oxttl parses them without recursion.
+- **Names a sub-request cannot carry.** A document whose name holds a comma is refused by the
+  lift, typed, before anything is issued: `urn:sparql:construct` reads `graph=` as a
+  comma-separated list, so the name would read a second resource. Ingest leaves such a
+  document out, reads nothing for it, and counts it.
+- **Ordinary file names.** Ingest lists each directory twice: the names as written (what
+  `include` is matched against) and the file module's `text/uri-list` face, which spells each
+  child with canonical percent escapes. A document's IRI carries the second spelling, so
+  `my notes.txt`, `résumé.txt`, `a(b).txt`, `a&b.txt` and `100%.txt` are documents, as is a
+  name with a comma (its comma is an escape, and no longer a second graph). No encoder is
+  written here.
+- **Only changed documents are lifted.** The record states the source's own
+  `knowledge:liftedUnder`: a digest of the declared lift, the declared mapping and the
+  mapping's text. A document the record settled at its current revision under the same digest
+  is not lifted: its recorded statements stand, so a no-change ingest lifts no document and
+  never calls the lift, so nothing checks the lift's grant. The skip does NOT notice a lift
+  whose answers change under the same IRI (measured: 0 lift calls, and the old statements
+  stay), nor a new version of this crate or of the bundled vocabulary. To make every document
+  lift again, change the declared lift or the declared mapping, or the mapping's text (each
+  gave the right graph in `tests/lift.rs`, the second lift answering differently from the
+  first). Do NOT remove the source's record graph: every document then reads as added and
+  nothing is deleted, so the graph keeps the old statements beside the new, and a document
+  removed meanwhile keeps its statements. The fingerprint is written last and the old one
+  first, so an ingest stopped midway leaves none, and the next ingest lifts every document.
+  The answer's fifth line counts the statements left out of the documents lifted in this run,
+  and says so: a no-change ingest lifts none, so it reads 0 though a too-long statement is
+  still left out. A changed mapping, mapping IRI or lift IRI lifts every document again;
+  `include` and `mode` do not change what a document lifts.
+- **Passages over a lifted document.** When the source declares a lift or a mapping and the
+  lift gives blocks with character ranges (a subject with one `oa:start` and one `oa:end`,
+  start inclusive, end exclusive, within the text), the chunk list answers those blocks, in
+  document order, as the document's passages, so a passage is a block a person can point at;
+  `urn:knowledge:passage:document:{d}:range:{start}-{end}` serves each. A lift that gives no
+  block leaves the chunking rule's paragraphs.
+- **Ingest.** A `Sink` on `urn:knowledge:graph:source:{s}` brings the store's named graph of
+  that name in step with the files: every document under the base that `include` takes
+  (listed through the kernel; a directory answers its listing), each lifted as above. A
+  document whose revision or lift changed has exactly its own statements replaced; a document
+  that is gone has them removed; a statement another document still states stays. Each
+  document's revision and statements are recorded in `urn:knowledge:record:source:{s}`, so
+  running it twice changes nothing. It answers what it did as counts, `text/plain`:
+
+  ```text
+  ingest notes: 3 documents into urn:knowledge:graph:source:notes, mode Mirror
+  added 0, replaced 1, removed 0, unchanged 2
+  statements inserted 2, deleted 2
+  left out 0: 0 whose name holds a comma, 0 that could not be lifted
+  left out 0 statements among the documents lifted in this run: each, as the record writes it, is longer than the 524288 bytes this crate puts in one update
+  ```
+
+  The last two lines are on every answer. The fourth counts the documents left out: those
+  whose name holds a comma, and those that could not be lifted. A document cannot be lifted
+  when its own answer cannot be used: with no lift declared, it is not RDF or not valid RDF
+  (`bad.ttl` that is not valid Turtle); with a lift, the lift answers no RDF or RDF that does
+  not parse; or its structure or its mapped answer is past 10,000 statements. Such a
+  document is left out and the rest of the run lands; what the record had of it stays in the
+  graph, made pending, so the next ingest lifts it again. Any other refusal (a grant missing, a
+  lift or an engine not served, a lift that refuses the document itself, or a lift with a blank
+  node) still refuses the whole ingest with nothing written. The fifth counts a statement whose
+  record line (the statement as N-Triples, written into the record with each `"` and `\` doubled)
+  is longer than the 524,288 bytes (`UPDATE_BYTES`) this crate puts in one update: it is left out
+  of the graph, never cut, and the sentence says what was measured, which is the record line, not
+  the statement. One such statement reads "left out 1 statement".
+
+  "statements inserted" counts what ingest sends the graph, not the net change: for a document
+  that is new, pending (a run stopped midway through it) or recorded in an older shape, every
+  one of its statements is sent again, since what a stopped run wrote is not known, and the
+  store takes a statement it already holds as no change. Such a pending or older-shape
+  document is counted "replaced" even when its file has not changed.
+
+  Only `Sink` runs ingest: `Source`, `Exists`, `Delete` and every other verb on that name are
+  refused `Unsupported` before anything is read, and a `Sink` with non-empty `content=` or any other
+  argument (ingest declares none) is refused `InvalidArgument`, in words, since ingest reads
+  the source's documents itself. An empty `content` is none, and the HTTP door's own
+  `received`, `client`, `principal`, `content-type` and `as` are ignored. A document whose name, as
+  `urn:knowledge:document:source:{s}:id:{id}`, is longer than 512 bytes refuses the ingest in
+  words before anything is written: the record's sizing read answers a line of about the name
+  and 140 bytes per statement, 20,000 a read, so the bound keeps one answer under 13 MiB,
+  inside the store's 16 MiB.
+
+  It writes through `urn:iki:store:graph-update` only, in updates of at most 512 KiB
+  (`UPDATE_BYTES`, under the store's 1 MiB bound on SPARQL text), and reads the record in
+  pages bounded by the bytes they hold: one read of short sizing lines (a key and a length per
+  statement, 20,000 a read), then each range of statements that fits 8 MiB read once, so a
+  record of 5,000 documents is a handful of queries, not one per few hundred revisions. A
+  record of more bytes costs more than in proportion: every range read hashes every statement
+  of its predicate again before it keeps its own range, so a record read in k ranges hashes the
+  record about k times. Measured: 21 MiB of record read in 2.08 s (11 queries), 42 MiB in
+  5.42 s (16 queries). The number of documents alone does not do this: 2,500 small documents
+  read in 0.30 s and 5,000 in 0.59 s, 6 queries at either count. A statement's key is its
+  subject and the SHA-256 of its whole literal, so two literals that share their opening
+  characters still have two keys. So 5,000 documents of five statements ingest, and so do their
+  removals (`tests/ingest_scale.rs`). The order lets the next ingest repair a run stopped at any
+  update: the record first names each changed document's old and new statements as pending,
+  then the documents' graph is written, then the record settles each document at its revision
+  and forgets each document that is gone. A stopped run never leaves a statement in the graph
+  that the record does not name, and a pending document is redone whole by the next ingest
+  (the test stops a run at every one of its updates, then runs clean). **Ingest never
+  writes a file**: `mode` is recorded (on the source's own IRI in the record) and answered
+  here, and enforced by whatever writes. A lift with a blank node (which no later ingest could
+  remove exactly), a base that does not
+  end in `/`, more than 10,000 documents (`INGEST_DOCUMENTS`), or a directory more than 32
+  below the base (ingest walks no deeper, and never leaves a deeper file out in silence) is
+  refused with nothing written. To read the source's graph in a corpus, name it as a part of the
+  source:
+  `<> dcterms:hasPart <urn:knowledge:graph:source:notes>`.
+- **Authority.** The lift and the structure take `urn:cap:knowledge:read:source:name:{s}`,
+  refused before anything is read, and whatever the lift, the mapping and the document take.
+  Ingest takes that, `urn:cap:store:write:graph:<urn:knowledge:graph:source:{s}>`,
+  `urn:cap:store:write:graph:<urn:knowledge:record:source:{s}>` and
+  `urn:cap:store:read:graph:<urn:knowledge:record:source:{s}>`, each checked before anything
+  is read and every one missing named in the `Denied`.
+  **The record graph's read token reads the whole source**: the record holds every document's
+  statements again, as text, so a caller granted
+  `urn:cap:store:read:graph:<urn:knowledge:record:source:{s}>` reads every statement of every
+  document of the source, as much as the source graph's own read token gives. Grant it only
+  to whoever may read the whole source.
+- **Dependencies.** The lift and the structure are cacheable, and the kernel records what
+  each read as its dependencies: the declaration, the document, the lift's answer and the
+  mapping. A cut of a changed document drops only that document's cached lift; a cut of a
+  changed mapping drops the lift of every document of the source. (No golden thread is
+  declared here: a golden thread is a name someone declares, and these are only the
+  dependencies the kernel records.) Ingest is a write and is never cached; a second ingest
+  over unchanged files lifts nothing (see below).
+- **Vocabulary.** `knowledge:lift`, `knowledge:mapping`, `knowledge:include`,
+  `knowledge:mode`, `knowledge:Mirror`, `knowledge:Seed` and `knowledge:Read` are defined in
+  [`src/vocabulary.ttl`](src/vocabulary.ttl); the record uses `knowledge:revision` and
+  `knowledge:statements`, whose definitions now say so.
+
+#### One graph per source, measured
+
+Each document's triples could have their own named graph, or every document of a source could
+share one graph with each document's triples replaceable. Measured with
+`tests/ingest_measure.rs` (`cargo test --release --test ingest_measure -- --ignored
+--nocapture`; rustc 1.100.1, release, an Intel i7-11800H, ikigai-store 0.7 in memory): 5,000
+documents of five statements each, one `urn:iki:store:graph-construct` read under exact
+graph tokens, the median of nine runs, each a distinct query so none came from the cache:
+
+| Query | One graph per document (5,000 graphs, 5,000 tokens, a `graph=` of 118,889 bytes) | One graph per source (one graph, one token) |
+|---|---|---|
+| one document's title, by value | 17.4 ms | 1.3 ms |
+| every document's title | 20.5 ms | 7.3 ms |
+
+**Chosen: one graph per source**, each document's triples replaceable through the record.
+The read is 13 times cheaper for a selective query and nearly 3 times for a whole one, and the
+grant is the deciding cost: the store's graph tokens are exact (no prefix), so granting a
+caller a whole source of per-document graphs takes one token per document, 5,000 here, and
+every document added later needs a new token before anyone can read it. One graph per source
+is granted with one token, `urn:cap:store:read:graph:<urn:knowledge:graph:source:{s}>`, however
+many documents it holds or gains. What it gives up, a grant to one document alone, is not a
+distinction the source grant makes either: a caller who may read a source may read all of it.
 
 ### Citations that stay put
 
@@ -470,12 +701,14 @@ small pure function, a SPARQL composer or a call to a model.
 
 | Set | Name | Kind | How | Status |
 |---|---|---|---|---|
-| source declaration | `urn:knowledge:source:name:{s}` | **ATOM** (config) | a Turtle file in the config home: which resources to ingest, their lift, their authority rank, the corpus they belong to | **live** |
+| source declaration | `urn:knowledge:source:name:{s}` | **ATOM** (config) | a Turtle file in the config home: which resources to ingest (`knowledge:documentBase`, `knowledge:include`), their lift (`knowledge:lift`, `knowledge:mapping`), their mode (`knowledge:mode`), their authority rank, the corpus they belong to | **live** |
 | corpus | `urn:knowledge:corpus:name:{c}` | list of names | the sources a corpus holds; a corpus is also a corridor (below). Today a Turtle file in the config home, `knowledge/corpus/{c}.ttl`, read by the graph list; not served at its own name yet | planned, ledger #3857 |
 | document | `urn:knowledge:document:source:{s}:id:{d}` | alias rule | onto the underlying resource: the source declaration's `knowledge:documentBase` followed by `{d}`, a pass-through in the target's media type; cached under the declaration's and the target's threads. Over files in the config home today (`urn:knowledge:file:path:…`); `urn:iki:ledger:item:N` and `urn:repo:{repo}:file:…` targets are ledger #3857 | **live** (files), planned, ledger #3857 |
-| lift | `urn:knowledge:lift:document:{d}` | transreption | the document's structure as RDF: ikigai-markdown's generic lift plus a mapping resource; the ledger's own Turtle as is; HTML through ikigai-html; PDF and slides by a text transreptor that keeps page and offsets; a database by an R2RML/RML mapping resource | planned, ledger #3857, #3860, #3861 |
+| lift | `urn:knowledge:lift:document:{d}` | transreption | the source's document as RDF: the lift its declaration names (`knowledge:lift`, issued with `src={d}` under the caller's capability, or the document itself when it is already RDF and none is declared) with its `knowledge:mapping` applied, a SPARQL CONSTRUCT run by `urn:sparql:construct`; at most 10,000 statements; cached under the document's and the mapping's threads. Which lift answers (ikigai-markdown's, ikigai-html, a PDF text transreptor, R2RML) is the host's binding and the declaration's choice | **live** (ledger #4800); the lifts themselves are ledger #3857, #3860, #3861 |
+| structure | `urn:knowledge:structure:document:{d}` | alias rule | the lift's own answer for the document before any mapping, N-Triples: what the mapping runs over | **live** (ledger #4800) |
+| source graph | `urn:knowledge:graph:source:{s}` | **ATOM** (the store's named graph) and a Sink | ingest: the source's documents' lifts in one named graph, each document's triples replaced when it changes and removed when it is gone, recorded in `urn:knowledge:record:source:{s}`; answers counts; never writes a file, and `knowledge:mode` is answered and enforced by whatever writes | **live** (ledger #4800) |
 | chunking rule | `urn:knowledge:chunking:name:{n}` | **ATOM** (config) | a Turtle file in the config home, `knowledge/chunking/{n}.ttl`: paragraphs packed into passages of at most `knowledge:maxCharacters` | **live** |
-| chunk list | `urn:knowledge:chunk:document:{d}:chunking:{n}` | list of names | a document's passages under a rule, in document order; cached under the document's and the rule's threads. Over files in the config home and source documents over them today; repository trees and lifts are ledger #3857 | **live** (files), planned, ledger #3857 |
+| chunk list | `urn:knowledge:chunk:document:{d}:chunking:{n}` | list of names | a document's passages under a rule, in document order; cached under the document's and the rule's threads. Over files in the config home and source documents over them today; a lifted document's passages are the blocks its lift gives with character ranges (ledger #4800); repository trees are ledger #3857 | **live** (files), planned, ledger #3857 |
 | passage | `urn:knowledge:passage:document:{d}:range:{start}-{end}` | tiny pure function | a slice of the document's text, in characters, end exclusive. Over files in the config home today; a slice of the lift's text once lifts land | **live** (files), planned, ledger #3857 |
 | revision | `urn:knowledge:revision:document:{d}` | tiny pure function, and a Sink | the BLAKE3 digest of the document's text, tagged `blake3-{hex}`; `Sink` archives the text, content-addressed, at `urn:knowledge:file:path:revision/{r}.txt`, never overwriting one. Over files in the config home today; a repository commit is ledger #3049 | **live** (files) |
 | passage as of a revision | `urn:knowledge:passage:revision:{r}:document:{d}:range:{start}-{end}` | tiny pure function | the text of revision `{r}`, from the document, its archive or the host's verdict store, checked against `{r}`; its Turtle face a Web Annotation target with quote and position selectors and `knowledge:currentPassage`; behind a persistent HTTP IRI that ikigai-name 302s to it (above) | **live** (files) |

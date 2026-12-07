@@ -1,6 +1,6 @@
 [package]
 name = "ikigai-knowledge"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -26,6 +26,17 @@ blake3 = "1"
 # ⚠ `"0.3.5"` is `<0.4.0` and `"0.2.5"` is `<0.3.0`.
 oxrdf = "0.3.5"
 oxttl = "0.2.5"
+# The ecosystem's one triple-term depth scan (`check_turtle_nesting`), read before every Turtle,
+# TriG, N-Triples or N-Quads parse here, so a nested `<<( … )>>` cannot overflow the parser's
+# stack. Default features off: the scans without oxrdfio or transreption, as its docs advise.
+# ⚠ `"0.7.0"` is `<0.8.0`.
+ikigai-rdf = { version = "0.7.0", default-features = false }
+# A source's `knowledge:include` globs, matched in time linear in the path (ripgrep's glob
+# crate, on regex-automata). Default features off: no `log`. Only the dev graph (oxigraph's
+# regex) already links what it needs; a fresh resolve of this crate adds `globset`, `bstr`,
+# `aho-corasick`, `regex-automata` and `regex-syntax` (`memchr` is already linked).
+# ⚠ `"0.4.16"` is `<0.5.0`.
+globset = { version = "0.4.16", default-features = false }
 
 # oxrdf draws on `rand` for blank-node ids; on wasm32-unknown-unknown its entropy comes from
 # the JS host (ikigai-inquiry and ikigai-rdf do the same). This crate never mints a blank node.
@@ -48,6 +59,10 @@ ikigai-fs = "0.7.0"
 # The module recipe as one test (`tests/conformance.rs`). 0.16.0 is the conformance on
 # core 0.5; every check runs by default since 0.12.0. ⚠ `"0.16.0"` is `<0.17.0`.
 ikigai-conformance = "0.16.0"
+# ikigai-sparql at urn:sparql:construct, where a source's mapping is run. A DEV-dependency only:
+# the host binds it; this crate reaches it through the kernel, by IRI. 0.7.1 is on core 0.5.
+# ⚠ `"0.7.1"` is `<0.8.0`.
+ikigai-sparql = "0.7.1"
 # The persistent-naming resolver, so a test shows an as-of passage's HTTP IRI answered with a
 # 302 by a `redirect` claim and its rule, then followed to the passage. A DEV-dependency
 # only: which resolver answers for a namespace is the operator's choice. 0.9.0 is the newest

@@ -22,7 +22,7 @@ use common::*;
 use ikigai_conformance::{Expected, Fixture, Suite};
 use ikigai_core::Verb;
 
-const OWN: [&str; 15] = [
+const OWN: [&str; 18] = [
     ikigai_knowledge::SOURCE_ID,
     ikigai_knowledge::GRAPH_ID,
     ikigai_knowledge::ENTITY_ID,
@@ -38,6 +38,9 @@ const OWN: [&str; 15] = [
     ikigai_knowledge::ONTOLOGY_ID,
     ikigai_knowledge::DRAFT_ID,
     ikigai_knowledge::VERDICT_ID,
+    ikigai_knowledge::STRUCTURE_ID,
+    ikigai_knowledge::LIFT_ID,
+    ikigai_knowledge::INGEST_ID,
 ];
 
 /// The store's endpoints, bound beside the module.
@@ -96,8 +99,19 @@ fn conforms() {
     // A source whose documents are the files under docs/, for the document alias.
     scratch.declare(
         "docs",
-        "<> <https://ikigai-rs.dev/ns/knowledge#documentBase> <urn:knowledge:file:path:docs/> .\n",
+        "<> <https://ikigai-rs.dev/ns/knowledge#documentBase> <urn:knowledge:file:path:docs/> ;\n\
+           <https://ikigai-rs.dev/ns/knowledge#include> \"*.ttl\" .\n",
     );
+    // A document that is already RDF: with no lift declared, its own lift, and what ingest
+    // takes (`*.ttl`).
+    std::fs::write(
+        knowledge.join("docs/graph.ttl"),
+        "<urn:example:a> <http://purl.org/dc/terms/title> \"A\" .\n",
+    )
+    .expect("write the RDF document");
+    let rdf = ikigai_knowledge::document_iri("docs", "graph.ttl");
+    let lifted = |id: &str| Fixture::new(id, Verb::Source).binding("d", &rdf);
+    let ingest = || Fixture::new(ikigai_knowledge::INGEST_ID, Verb::Sink).binding("s", "docs");
     let aliased = || {
         Fixture::new(ikigai_knowledge::DOCUMENT_ID, Verb::Source)
             .binding("s", "docs")
@@ -284,6 +298,27 @@ fn conforms() {
         .cacheable(ikigai_knowledge::CHUNK_ID)
         .cacheable(ikigai_knowledge::PASSAGE_ID)
         .cacheable(ikigai_knowledge::DOCUMENT_ID)
+        .cacheable(ikigai_knowledge::STRUCTURE_ID)
+        .cacheable(ikigai_knowledge::LIFT_ID)
+        .fixture(lifted(ikigai_knowledge::STRUCTURE_ID))
+        .fixture(lifted(ikigai_knowledge::LIFT_ID))
+        .enforced_under(lifted(ikigai_knowledge::LIFT_ID).capability(reader(&scratch, "another")))
+        .enforced_under(
+            lifted(ikigai_knowledge::STRUCTURE_ID).capability(reader(&scratch, "another")),
+        )
+        .fixture(ingest())
+        // The store grants the Sink declares are held, for ANOTHER source's graphs, so the
+        // kernel's floor admits the probe and the module's own source rule refuses it.
+        .enforced_under(ingest().capability(ikigai_core::Capability::scoped([
+            ikigai_knowledge::source_scope("another"),
+            format!("urn:cap:fs:read:{}", scratch.knowledge().display()),
+            ikigai_store::cap_read_graph(&ikigai_knowledge::record_graph("another")),
+            format!(
+                "{}{}",
+                ikigai_knowledge::STORE_GRAPH_WRITE_PREFIX,
+                ikigai_knowledge::source_graph("another")
+            ),
+        ])))
         .fixture(aliased())
         .enforced_under(aliased().capability(reader(&scratch, "another")))
         .cacheable(ikigai_knowledge::REVISION_ID)
@@ -340,14 +375,16 @@ fn conforms() {
         .run_blocking(&kernel);
     eprintln!("{report}");
     report.assert_clean_with(&Expected::new().walked(OWN));
-    // Exactly five actions are unprobed, each by one check. BODIES for the trail and the
+    // Exactly six actions are unprobed, each by one check. BODIES for the trail and the
     // draft: each is live by decision (a model drafts it), so two independent calls cannot be
     // compared byte for byte; and for the verdict, read live from the host's store, which has
     // no golden thread. OUTPUTS for the document: a declared pass-through whose face is the target's,
     // which the walk cannot resolve from a binding; `tests/document.rs` holds the served
     // type to the target's. OUTPUTS for the revision's Sink, which archives a revision: it
     // takes no `content` (it writes the document's own text), so the walk never fires it;
-    // `tests/revision.rs` fires it and reads what it serves. Every other endpoint is observed
+    // `tests/revision.rs` fires it and reads what it serves. OUTPUTS for ingest's Sink, which
+    // writes the store and takes no `content` either; `tests/lift.rs` fires it and reads the
+    // counts it answers and the graph it wrote. Every other endpoint is observed
     // by every check.
     let unprobed: Vec<(String, ikigai_conformance::Check)> = report
         .unprobed
@@ -363,6 +400,10 @@ fn conforms() {
             ),
             (
                 ikigai_knowledge::DOCUMENT_ID.to_string(),
+                ikigai_conformance::Check::Outputs
+            ),
+            (
+                ikigai_knowledge::INGEST_ID.to_string(),
                 ikigai_conformance::Check::Outputs
             ),
             (
