@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Minor
+
+- Each topic's trail answer has its own name, `urn:knowledge:trail:corpus:{c}:topic:{digest}`,
+  `{digest}` the hex BLAKE3 of the topic text as given (ledger #4926). Before, every topic's
+  answer was the one node `urn:knowledge:trail:corpus:{c}`, so answers to two topics made
+  conflicting statements about it (abstained, and kept claims). The keyed name carries
+  `knowledge:abstained`, `knowledge:removedClaims` and `knowledge:truncated`, and every
+  annotation is `dcterms:isPartOf` it; annotation IRIs are now fragments of it. The answer is
+  `.cacheable()`, so each topic is its own cache entry (it still holds only when the model door
+  is). New: `trail_answer_iri`, `TRAIL_TOPIC_TEMPLATE`.
+- The old name with `topic=` still works for one release and answers the same graph with the
+  keyed subject. It goes away after that release.
+
+#### Upgrade
+
+Nothing persisted: trail answers are computed. A consumer that stored the old subject or
+annotation IRIs sees new ones; read the subject from the keyed name. Because the subject IRI
+changes, this is a minor version under 0.x even though every old caller still gets an answer.
+
 ### Patch
 
 - Builds for wasm32 again on a fresh resolve.
