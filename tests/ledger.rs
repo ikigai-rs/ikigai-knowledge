@@ -454,3 +454,48 @@ fn entity_and_neighborhood_graphs_have_no_blank_nodes() {
         assert!(!answer.contains("_:"), "{answer}");
     }
 }
+
+// ------------------------------------------------------------ deep RDF (ledger #4804)
+
+/// The store's N-Triples answer to a CONSTRUCT is bounded in triple-term depth before it is
+/// parsed, so a store (or whatever the host bound at the door) that answers a nested
+/// `<<( … )>>` is refused in words. In a child process on a 2 MiB thread: without the bound,
+/// the child aborts and this test fails.
+#[test]
+fn a_deep_construct_answer_is_refused_on_a_small_stack() {
+    on_a_small_stack(
+        "a_deep_construct_answer_is_refused_on_a_small_stack",
+        || {
+            use ikigai_core::{
+                EndpointSpace, Fallback, FnEndpoint, Kernel, ReprType, Space, UriTemplate,
+            };
+            use std::sync::Arc;
+            let scratch = Scratch::new("deep-construct");
+            scratch.declare("ledger", LEDGER_SOURCE);
+            scratch.declare_corpus("work", WORK);
+            let answer = FnEndpoint::new("construct-stub", |_| {
+                Ok(ikigai_core::Representation::new(
+                    ReprType::new("application/n-triples"),
+                    deep_statement().into_bytes(),
+                ))
+            });
+            // The stub answers the CONSTRUCT; the real store answers everything else.
+            let construct = EndpointSpace::new().bind(
+                UriTemplate::parse("urn:iki:store:graph-construct").unwrap(),
+                answer,
+            );
+            let spaces: Vec<Arc<dyn Space>> = vec![
+                Arc::new(ikigai_knowledge::space()),
+                Arc::new(construct),
+                Arc::new(mount(&scratch)),
+                Arc::new(ikigai_store::space(seeded_store())),
+            ];
+            let kernel = Kernel::new(Arc::new(Fallback::new(spaces)));
+            let refused = entity(&kernel, ITEM1, &grants(&scratch, &[DEFAULT]));
+            assert!(
+                matches!(&refused, Err(Error::Endpoint(why)) if why.contains(TOO_DEEP)),
+                "{refused:?}"
+            );
+        },
+    );
+}

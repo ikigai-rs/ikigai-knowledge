@@ -108,6 +108,7 @@
 
 use std::collections::BTreeMap;
 
+mod depth;
 mod document;
 mod draft;
 mod graph;

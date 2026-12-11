@@ -63,8 +63,10 @@ words, the tests pin those lines exactly, and this file says what has not been t
   and both faces), a corpus name that is not one path segment (`InvalidArgument` naming
   `corpus`), a corpus the caller may not read (`Denied` naming the scope it takes), a corpus or
   source not declared (`NotFound` naming the file it looked for), a corpus part that is not a
-  source (refused naming the file), and no store in the kernel (`NotFound` saying how a host
-  binds one).
+  source (refused naming the file), no store in the kernel (`NotFound` saying how a host
+  binds one), and a store answer nesting triple terms too deep (refused: "the store's
+  N-Triples answer nests its RDF triple terms more than 64 deep, the most this crate parses:
+  it was refused before any parse; flatten the nesting").
 - **The chunking rule, chunk list and passage faces** (`urn:knowledge:chunking:name:{n}`,
   `urn:knowledge:chunk:document:{d}:chunking:{n}`,
   `urn:knowledge:passage:document:{d}:range:{start}-{end}`, all `text/plain`): the rule as one
@@ -160,6 +162,13 @@ words, the tests pin those lines exactly, and this file says what has not been t
   a host that keeps no verdicts (`Unavailable` saying how a host binds a store), a retraction with nothing in effect (`Conflict`), an unknown decision
   (`InvalidArgument` naming `decision` and the four), and a verdict nobody wrote (`NotFound`
   saying no person has judged it).
+- **The depth refusal** (ledger #4804): text nesting RDF 1.2 triple terms more than 64 deep is
+  refused before any parse with one sentence that names the text and says what to do,
+  "{what} nests its RDF triple terms more than 64 deep, the most this crate parses: it was
+  refused before any parse; flatten the nesting". `{what}` is `a correction` (`InvalidArgument`
+  naming `content`), ``verdict on `{draft}` ``, ``ontology `{n}`: knowledge/ontology/{n}.ttl``,
+  `the reply of urn:llm:ask`, `urn:shacl:validate's report` or `the store's N-Triples answer`
+  (each `Endpoint`). The sentence holds no text of the refused input.
 - **Self-description**: the endpoint's title, summary and argument summary, which a catalog, an
   MCP tool list or a person reading Meta sees.
 
@@ -204,6 +213,7 @@ The tests run on every pull request in CI and gate merge.
 | The decision trail's lines and refusal kinds | Pass | `tests/trail.rs` (13 tests): the text face's exact lines for a mixed draft, an abstention and a topic that links to nothing; the Web Annotation statements; a control character in a claim never reaching the face; the `topic` and `as` refusals, the no-model sentence, and the `Denied` naming `urn:cap:llm:use:` for a caller with no model grant; `cargo test` | each line's words and order, the counts in a number and a word that agree, the refusal kind and argument | how a client shows the lines; whether a model's sentence is clear when heard |
 | Blank nodes, trail annotation identity and literal quotes | Pass | `tests/ledger.rs` and `tests/trail.rs`; `cargo test` | graph statements omit blank terms; Turtle annotation IRIs are stable for the same topic and claim, distinguish changed ones, and preserve quoted punctuation and character offsets | how a client presents RDF or reads it aloud |
 | The draft's and the verdict's lines and refusal kinds | Pass | `tests/draft.rs` (14 tests): the draft's first line, its provisional sentence, `inferred` before each statement and the removed count; the verdict's first line for holds, orphaned (changed and gone) and retracted, the judged passage line, the accepted statements, the note, the history count; the `Denied` sentences for a model, an undeclared principal, a capability naming nobody and root; the `Conflict` for an unknown digest and for a lost race; the refusal of a note with a control character; `cargo test`, rustc 1.100.0 and 1.88 | each line's words, the counts in a number and a word that agree, the refusal kind and argument | how a client shows the lines; whether a model's literal is clear when heard |
+| The depth refusal's sentence and kind | Pass | `tests/draft.rs` `a_deep_correction_is_refused_on_a_small_stack`, `a_deep_stored_verdict_is_refused_on_a_small_stack`, `a_deep_ontology_is_refused_on_a_small_stack`, `a_deep_model_reply_is_refused_on_a_small_stack`, `a_deep_shacl_report_is_refused_on_a_small_stack`; `tests/ledger.rs` `a_deep_construct_answer_is_refused_on_a_small_stack`; each in a child process on a 2 MiB thread; `cargo test` | the refusal kind, the argument a correction's refusal names, the correction's whole sentence, and the words "nests its RDF triple terms more than 64 deep" in the other five | the other five sentences' heads (`{what}`), which no test pins whole; whether the sentence is clear when heard |
 | Self-description is well formed | Pass | `tests/conformance.rs`, ikigai-conformance 0.14.0 (ARGSPECS, VALIDATE, OUTPUTS among its checks) | a title, a summary, every argument described and typed | whether the summary is clear when heard |
 | Automated WCAG checker (for example axe) | Blocked | this crate emits no HTML, so there is no page here to run one on | | |
 | Screen reader reading the text face and the refusals | Blocked | no screen reader has been used on this output | | |
@@ -306,6 +316,7 @@ and before any conformance claim.
 | 2026-11-25 | The prompt, the ontology, the draft's and the verdict's faces and refusals (ledger #3858) | `tests/draft.rs` and the conformance walk over fifteen endpoints |
 | 2026-11-27 | The refusal of a kept revision's text to a caller who may not read its document (ledger #3858) | `tests/draft.rs`: `the_kept_revision_answers_only_its_document_and_only_a_caller_who_may_read_it` |
 | 2026-11-27 | The verdict's `judged passage` line, naming the passage as of its document's revision (ledger #3858) | `tests/draft.rs`: `a_verdict_cites_the_passage_as_of_the_revision_the_person_judged` |
+| 2026-12-11 | The depth refusal for RDF nesting triple terms more than 64 deep (ledger #4804) | `tests/draft.rs` and `tests/ledger.rs`: the six `a_deep_…_is_refused_on_a_small_stack` tests |
 
 ## References
 

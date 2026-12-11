@@ -368,7 +368,9 @@ async fn read_verdict(store: &dyn VerdictStore, draft: &str) -> Result<Option<(V
             "{what}: the store holds no verdict this module wrote"
         ))
     };
+    crate::depth::depth_bounded(&body, &what).map_err(Error::Endpoint)?;
     let mut triples = Vec::new();
+    // Stops at the parser's first error, as the depth scan requires.
     for t in TurtleParser::new().for_slice(&body) {
         triples.push(t.map_err(|_| bad())?);
     }
@@ -627,7 +629,9 @@ fn correction(inv: &Invocation<'_>) -> Result<String> {
         name: "content".to_string(),
         detail,
     };
+    crate::depth::depth_bounded(content.as_bytes(), "a correction").map_err(bad)?;
     let mut lines = Vec::new();
+    // Stops at the parser's first error, as the depth scan requires.
     for t in TurtleParser::new().for_slice(content.as_bytes()) {
         let t = t.map_err(|e| bad(format!("a correction is Turtle: {e}")))?;
         if matches!(t.subject, NamedOrBlankNode::BlankNode(_))

@@ -608,6 +608,125 @@ fn a_correction_supersedes_and_a_retraction_withdraws() {
     ));
 }
 
+// ------------------------------------------------------------ deep RDF (ledger #4804)
+//
+// Each parse of RDF here is bounded in triple-term depth before it parses, so a nested
+// `<<( … )>>` is refused in words and never overflows a door's stack. Each case runs in a
+// child process on a 2 MiB thread: without the bound, the child aborts and the test fails.
+
+/// A person's correction is request input: the deepest-reaching of the parses.
+#[test]
+fn a_deep_correction_is_refused_on_a_small_stack() {
+    on_a_small_stack("a_deep_correction_is_refused_on_a_small_stack", || {
+        let scratch = setup("deep-correction");
+        let (kernel, _) = host(&scratch, REPLY, None);
+        let alice = judge(&scratch, ALICE_PERSON);
+        let digest = digest_of(&read_draft(&kernel, None, &alice).expect("the draft"));
+        let content = deep_statement();
+        let refused = judge_draft(
+            &kernel,
+            &[
+                ("decision", "correct"),
+                ("digest", &digest),
+                ("content", &content),
+            ],
+            &alice,
+        );
+        assert!(
+            matches!(&refused, Err(Error::InvalidArgument { name, detail })
+                if name == "content" && detail == "a correction nests its RDF triple terms more \
+                    than 64 deep, the most this crate parses: it was refused before any parse; \
+                    flatten the nesting"),
+            "{refused:?}"
+        );
+    });
+}
+
+/// A verdict the store holds is read back before every replay: a deep one, written by an
+/// older release or another writer, is refused.
+#[test]
+fn a_deep_stored_verdict_is_refused_on_a_small_stack() {
+    on_a_small_stack("a_deep_stored_verdict_is_refused_on_a_small_stack", || {
+        let scratch = setup("deep-verdict");
+        let kept = verdicts();
+        let (kernel, _) = host_with(&scratch, REPLY, None, kept.clone());
+        futures::executor::block_on(kept.write(&draft(), None, deep_statement().into_bytes()))
+            .expect("the store keeps it");
+        let refused = verdict(&kernel, None, &judge(&scratch, ALICE_PERSON));
+        assert!(
+            matches!(&refused, Err(Error::Endpoint(why)) if why.contains(TOO_DEEP)),
+            "{refused:?}"
+        );
+    });
+}
+
+/// The ontology file is read through the file door.
+#[test]
+fn a_deep_ontology_is_refused_on_a_small_stack() {
+    on_a_small_stack("a_deep_ontology_is_refused_on_a_small_stack", || {
+        let scratch = setup("deep-ontology");
+        std::fs::write(
+            scratch.knowledge().join("ontology/extraction.ttl"),
+            deep_statement(),
+        )
+        .expect("the ontology");
+        let (kernel, _) = host(&scratch, REPLY, None);
+        let refused = issue(
+            &kernel,
+            request(Verb::Source, "urn:knowledge:ontology:name:extraction", &[]),
+            &Capability::scoped(reading(&scratch)),
+        );
+        assert!(
+            matches!(&refused, Err(Error::Endpoint(why)) if why.contains(TOO_DEEP)),
+            "{refused:?}"
+        );
+    });
+}
+
+/// A model's drafted answer is the model's text.
+#[test]
+fn a_deep_model_reply_is_refused_on_a_small_stack() {
+    on_a_small_stack("a_deep_model_reply_is_refused_on_a_small_stack", || {
+        let scratch = setup("deep-reply");
+        let (kernel, _) = host(&scratch, &deep_statement(), None);
+        let refused = read_draft(&kernel, None, &judge(&scratch, ALICE_PERSON));
+        assert!(
+            matches!(&refused, Err(Error::Endpoint(why)) if why.contains(TOO_DEEP)),
+            "{refused:?}"
+        );
+    });
+}
+
+/// The SHACL report is the validator's answer, whichever validator the host bound.
+#[test]
+fn a_deep_shacl_report_is_refused_on_a_small_stack() {
+    on_a_small_stack("a_deep_shacl_report_is_refused_on_a_small_stack", || {
+        use ikigai_core::{FnEndpoint, ReprType, UriTemplate};
+        let scratch = setup("deep-report");
+        let (llm, _) = llm_stub(REPLY);
+        let report = FnEndpoint::new("shacl-stub", |_| {
+            Ok(ikigai_core::Representation::new(
+                ReprType::new("text/turtle"),
+                deep_statement().into_bytes(),
+            ))
+        });
+        let shacl = ikigai_core::EndpointSpace::new()
+            .bind(UriTemplate::parse("urn:shacl:validate").unwrap(), report);
+        let spaces: Vec<Arc<dyn Space>> = vec![
+            Arc::new(ikigai_knowledge::space_with_verdicts(verdicts())),
+            Arc::new(mount(&scratch)),
+            Arc::new(llm),
+            Arc::new(shacl),
+        ];
+        let kernel = Kernel::new(Arc::new(Fallback::new(spaces)));
+        let refused = read_draft(&kernel, None, &judge(&scratch, ALICE_PERSON));
+        assert!(
+            matches!(&refused, Err(Error::Endpoint(why)) if why.contains(TOO_DEEP)),
+            "{refused:?}"
+        );
+    });
+}
+
 #[test]
 fn a_verdict_nobody_wrote_is_not_found() {
     let scratch = setup("none");
