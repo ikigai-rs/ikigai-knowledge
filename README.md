@@ -423,6 +423,17 @@ source urn:knowledge:verdict:draft:urn:knowledge:draft:passage:…:model:claude-
   splits at its first `:model:`. A kernel with nothing at `urn:llm:ask` or
   `urn:shacl:validate` is `NotFound` saying how a host binds one. A verdict nobody wrote is
   `NotFound`; a retraction with nothing in effect is `Conflict`.
+- **Deep RDF is refused, never parsed.** A correction's `content=`, a verdict read back from
+  the host's store, the ontology file, the model's reply, the SHACL report and the store's
+  N-Triples answer to every CONSTRUCT here (an entity, a neighborhood, a decision trail, a
+  draft's `corpus=`) are scanned before the parse by ikigai-rdf's `check_turtle_nesting`.
+  Nesting RDF 1.2 triple terms (`<<( … )>>`, `<< … >>`) more than 64 deep is refused with
+  "{what} nests its RDF triple terms more than 64 deep, the most this crate parses: it was
+  refused before any parse; flatten the nesting": `InvalidArgument` naming `content` for a
+  correction, `Endpoint` for the rest. The parser copies a triple term recursively, once per
+  level, so without the bound such text overflows a door's stack and aborts the host
+  (`tests/draft.rs` and `tests/ledger.rs`, `a_deep_…_is_refused_on_a_small_stack`, each in a
+  child process on a 2 MiB thread).
 - **Not built yet.** The entity's closure over accepted verdicts, `owl:sameAs` verdicts and
   ikigai-reason (below), and ikigai-judge's correction loop driving the `Sink` (ikigai-judge
   is not published yet).

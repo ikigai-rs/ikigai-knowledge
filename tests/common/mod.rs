@@ -440,3 +440,54 @@ impl ikigai_core::Endpoint for ShaclBridge {
             .output("application/json")
     }
 }
+
+// ------------------------------------------------------------------ deep RDF (ledger #4804)
+
+/// The refusal every bounded parse words, in part: the sentence README and ACCESSIBILITY.md
+/// name.
+pub const TOO_DEEP: &str = "nests its RDF triple terms more than 64 deep";
+
+/// An RDF 1.2 triple term nested `depth` levels deep: far past the bound, and deep enough to
+/// overflow a 2 MiB stack when an unbounded parser copies it.
+pub fn nested(depth: usize) -> String {
+    "<<( <urn:x:s> <urn:x:p> ".repeat(depth) + "<urn:x:o>" + &" )>>".repeat(depth)
+}
+
+/// One statement whose object is [`nested`] 20,000 deep (about 600 KB).
+pub fn deep_statement() -> String {
+    format!("<urn:x:a> <urn:x:p> {} .\n", nested(20_000))
+}
+
+/// The environment variable that tells the test binary it is the child [`on_a_small_stack`]
+/// spawned.
+const DEEP_CHILD: &str = "IKIGAI_KNOWLEDGE_DEEP_CHILD";
+
+/// Run `case` in a CHILD PROCESS on a thread with a 2 MiB stack (a door's request stack), so
+/// a stack overflow, which aborts the process and cannot be caught, fails this test's
+/// assertion instead of the whole suite. `test` is the calling test's own name: the child is
+/// this binary, re-run with `--exact test`. `case` returns normally only when the deep input
+/// was refused; the parent then reads its marker line.
+pub fn on_a_small_stack(test: &str, case: fn()) {
+    if std::env::var(DEEP_CHILD).as_deref() == Ok(test) {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(case)
+            .expect("a 2 MiB thread")
+            .join()
+            .expect("the case on a 2 MiB thread");
+        println!("deep refused: {test}");
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(DEEP_CHILD, test)
+        .output()
+        .expect("the child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains(&format!("deep refused: {test}\n")),
+        "the child failed ({:?}): {stdout}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

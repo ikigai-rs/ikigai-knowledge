@@ -26,6 +26,11 @@ blake3 = "1"
 # ⚠ `"0.3.5"` is `<0.4.0` and `"0.2.5"` is `<0.3.0`.
 oxrdf = "0.3.5"
 oxttl = "0.2.5"
+# The ecosystem's one triple-term depth scan (`check_turtle_nesting`), read before every
+# Turtle and N-Triples parse here, so a nested `<<( … )>>` cannot overflow a door's stack
+# (ledger #4804). Default features off: the scans alone, without oxrdfio or transreption.
+# ⚠ `"0.7.0"` is `<0.8.0`.
+ikigai-rdf = { version = "0.7.0", default-features = false }
 
 # oxrdf draws on `rand` for blank-node ids; on wasm32-unknown-unknown its entropy comes from
 # the JS host (ikigai-inquiry and ikigai-rdf do the same). This crate never mints a blank node.
