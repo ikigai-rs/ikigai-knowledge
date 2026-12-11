@@ -201,7 +201,13 @@ impl Endpoint for TrailEndpoint {
                  abstains. text/plain by default, as=text/turtle for Web Annotations with \
                  quote and position selectors. Takes urn:cap:knowledge:read:corpus:name:{c}; \
                  a graph you hold no urn:cap:store:read:graph:<iri> for is never read, and the \
-                 draft is asked under your urn:cap:llm:use:<provider>.",
+                 draft is asked under your urn:cap:llm:use:<provider>. Each topic's answer is \
+                 its own resource, urn:knowledge:trail:corpus:{c}:topic:{digest}, {digest} the \
+                 hex BLAKE3 of the topic text as given: the subject of knowledge:abstained, \
+                 knowledge:removedClaims and knowledge:truncated, and what every annotation is \
+                 dcterms:isPartOf. It is asked with topic= too, and a {digest} that is not the \
+                 topic's is refused. For one release urn:knowledge:trail:corpus:{c} with \
+                 topic= answers the same graph, with the keyed subject.",
             )
             .verb(Verb::Source)
             .verb(Verb::Meta)
@@ -212,7 +218,12 @@ impl Endpoint for TrailEndpoint {
             .requires(LLM_USE)
             .input(
                 ArgSpec::new("c")
-                    .summary("the corpus's name: the file knowledge/corpus/{c}.ttl")
+                    .summary(
+                        "the corpus's name: the file knowledge/corpus/{c}.ttl; on the keyed \
+                         name urn:knowledge:trail:corpus:{c}:topic:{digest} it is followed by \
+                         :topic: and the hex BLAKE3 of topic=, refused when that digest is not \
+                         the topic's",
+                    )
                     .class(XSD_STRING)
                     .binding(),
             )

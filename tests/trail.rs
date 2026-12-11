@@ -548,19 +548,61 @@ fn the_keyed_name_is_stable_and_every_annotation_links_to_it() {
 
 #[test]
 fn the_answer_is_cached_per_topic() {
+    // A cacheable model door, so the answer's own declaration is what decides: without
+    // `.cacheable()` on the answer it is held uncached however the model answers.
     let s = Scratch::new("trail-answer-cache");
     s.declare("ledger", LEDGER_SOURCE);
     s.declare_corpus("work", WORK);
-    let (llm, seen) = llm_stub_with(&mixed_draft(), true);
+    let (llm, _) = llm_stub_with(&mixed_draft(), true);
     let kernel = trail_kernel(&s, llm);
     let cap = grants(&s, &[DEFAULT]);
-    let first = trail(&kernel, "oxigraph", None, &cap).unwrap();
-    let asked = seen.lock().unwrap().len();
-    assert_eq!(first, trail(&kernel, "oxigraph", None, &cap).unwrap());
-    assert_eq!(seen.lock().unwrap().len(), asked, "same topic: a cache hit");
-    trail(&kernel, "Oxigraph", None, &cap).unwrap();
+    let ask = |topic: &str| {
+        request(
+            Verb::Source,
+            &format!("{TRAIL_PREFIX}work"),
+            &[("topic", topic)],
+        )
+    };
+    for topic in ["oxigraph", "nothing-matches-this"] {
+        assert!(
+            !kernel.is_cached(&ask(topic), &cap),
+            "{topic}: not yet asked"
+        );
+        let answer = issue(&kernel, ask(topic), &cap).unwrap();
+        assert_eq!(
+            answer.uncached_reason(),
+            None,
+            "{topic}: the answer is cacheable, abstaining or not"
+        );
+        assert!(
+            kernel.is_cached(&ask(topic), &cap),
+            "{topic}: held after one ask"
+        );
+    }
+    // Each topic is its own entry: a third topic is not served from either.
     assert!(
-        seen.lock().unwrap().len() > asked,
+        !kernel.is_cached(&ask("Oxigraph"), &cap),
         "another topic: another entry"
     );
+    issue(&kernel, ask("Oxigraph"), &cap).unwrap();
+    assert!(kernel.is_cached(&ask("Oxigraph"), &cap));
+    assert!(
+        kernel.is_cached(&ask("oxigraph"), &cap),
+        "the first entry stands"
+    );
+}
+
+#[test]
+fn meta_describes_the_keyed_name() {
+    let (_s, kernel, _) = setup("trail-answer-meta", &mixed_draft());
+    let iri = trail_answer_iri("work", "oxigraph");
+    let described = kernel
+        .describe(&ikigai_core::Iri::parse(&iri).unwrap())
+        .expect("the keyed name is described");
+    let described = format!("{described:?}");
+    assert!(
+        described.contains("urn:knowledge:trail:corpus:{c}:topic:{digest}"),
+        "{described}"
+    );
+    assert!(described.contains("is refused"), "{described}");
 }
