@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Minor
+
+- Each topic's trail answer has its own name, `urn:knowledge:trail:corpus:{c}:topic:{digest}`,
+  `{digest}` the hex BLAKE3 of the topic text as given (ledger #4926). Before, every topic's
+  answer was the one node `urn:knowledge:trail:corpus:{c}`, so answers to two topics made
+  conflicting statements about it (abstained, and kept claims). The keyed name carries
+  `knowledge:abstained`, `knowledge:removedClaims` and `knowledge:truncated`, and every
+  annotation is `dcterms:isPartOf` it; annotation IRIs are now fragments of it. The trail
+  endpoint's description (Meta, the catalog) names the keyed form, says it is asked with
+  `topic=`, and that a digest which is not the topic's is refused. New: `trail_answer_iri`,
+  `TRAIL_TOPIC_TEMPLATE`.
+- The answer is now cacheable, so each topic is its own cache entry. An answer that abstains
+  before drafting never calls the model, so it is now cached outright; one that drafted is
+  cached only when the model door's answer is, because uncacheability propagates.
+- The old name with `topic=` still works for one release and answers the same graph with the
+  keyed subject. It goes away after that release.
+
 ### Patch
 
 - Builds for wasm32 again on a fresh resolve.
@@ -19,6 +36,11 @@
 
 #### Upgrading
 
-Nothing persisted changes. A verdict in a host's verdict store, or an ontology file, that an
+Trail answers are computed, so nothing persisted changes for them. A consumer that stored the
+old trail subject or annotation IRIs sees new ones; read the subject from the keyed name
+`urn:knowledge:trail:corpus:{c}:topic:{digest}`. Because the subject IRI changes, this is a
+minor version under 0.x even though every old caller still gets an answer.
+
+For the nesting bound, nothing persisted changes either. A verdict in a host's verdict store, or an ontology file, that an
 older release wrote or read and that nests triple terms more than 64 deep is now refused in
 words where it aborted the process before; flatten it, or remove it from the store.

@@ -289,6 +289,15 @@ pub fn trail_quads() -> String {
 /// A stand-in for ikigai-llm's `urn:llm:ask`: answers `reply`, and records every prompt it
 /// was given, so a test can see exactly what the model saw.
 pub fn llm_stub(reply: &str) -> (EndpointSpace, Arc<std::sync::Mutex<Vec<String>>>) {
+    llm_stub_with(reply, false)
+}
+
+/// [`llm_stub`], whose answer is `.cacheable()` when `cached`: a model door that holds its
+/// answers, so the cache holds what is drafted over it.
+pub fn llm_stub_with(
+    reply: &str,
+    cached: bool,
+) -> (EndpointSpace, Arc<std::sync::Mutex<Vec<String>>>) {
     use ikigai_core::{Description, FnEndpoint, ReprType};
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let record = seen.clone();
@@ -300,10 +309,8 @@ pub fn llm_stub(reply: &str) -> (EndpointSpace, Arc<std::sync::Mutex<Vec<String>
             .lock()
             .unwrap()
             .push(format!("{system}\n---\n{prompt}"));
-        Ok(Representation::new(
-            ReprType::new("text/plain"),
-            reply.clone().into_bytes(),
-        ))
+        let answer = Representation::new(ReprType::new("text/plain"), reply.clone().into_bytes());
+        Ok(if cached { answer.cacheable() } else { answer })
     })
     .with_description(
         Description::new("llm-stub")

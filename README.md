@@ -134,6 +134,11 @@ source urn:knowledge:trail:corpus:work topic=oxigraph
 source urn:knowledge:trail:corpus:work topic=oxigraph as=text/turtle
 ```
 
+The old name with `topic=` keeps answering for one release, with the keyed IRI as the
+subject (not a forward: the same graph, the keyed name). It goes away after that release; the
+keyed name is `ikigai_knowledge::trail_answer_iri(corpus, topic)`. A consumer that stored the
+old subject IRI sees a new subject.
+
 1. **Link.** The topic is matched, case-insensitively and as a literal, against `dcterms:title`,
    `rdfs:label` and `skos:prefLabel` in the corpus's graphs the caller may read: one SPARQL
    CONSTRUCT, the first 5 entities in IRI order.
@@ -154,8 +159,10 @@ source urn:knowledge:trail:corpus:work topic=oxigraph as=text/turtle
   character range and its quote, then how many claims were removed. `as=text/turtle` is one
   [Web Annotation](https://www.w3.org/TR/annotation-model/) per claim, `oa:bodyValue` the claim,
   targeting the passage with an `oa:TextQuoteSelector` and an `oa:TextPositionSelector`
-  (`oa:start` inclusive, `oa:end` exclusive, in characters). The answer's own IRI carries
-  `knowledge:abstained true` when it abstains, `knowledge:removedClaims n` when the check removed
+  (`oa:start` inclusive, `oa:end` exclusive, in characters). The answer's own IRI is
+  `urn:knowledge:trail:corpus:{c}:topic:{digest}`, `{digest}` the hex BLAKE3 of the topic text as
+  given, so each topic's answer is its own node, and every annotation says it
+  `dcterms:isPartOf` it. That IRI carries `knowledge:abstained true` when it abstains, `knowledge:removedClaims n` when the check removed
   any, and `knowledge:truncated true` when a neighborhood was cut.
 - **Authority.** As the neighborhood: `urn:cap:knowledge:read:corpus:name:{c}`, source grants,
   the files, and the narrow store graph grants. A graph the caller may not read is never in
@@ -497,8 +504,8 @@ small pure function, a SPARQL composer or a call to a model.
 | entity | `urn:knowledge:entity:id:{e}` (`corpus=`) | generic composer | SPARQL CONSTRUCT over the corpus's graphs the caller may read, closed over `owl:sameAs` by a property path. Over the work ledger's structured graphs today; the closure over accepted verdicts, and ikigai-reason's closure, are planned (ledger #3858) | **live** (ledger), planned #3858 |
 | graph | `urn:knowledge:graph:corpus:{c}` | list of names | the named graphs of a corpus that exist and the caller may read, for `graph=` sources | **live** |
 | neighborhood | `urn:knowledge:neighborhood:entity:{e}:depth:{n}` (`corpus=`, `nodes=`) | generic composer | a bounded SPARQL CONSTRUCT walk: a depth (1 to 3) and a node budget (default 100, at most 1000) | **live** |
-| decision trail | `urn:knowledge:trail:corpus:{c}` (`topic=`, `nodes=`) | composition | over a structured corpus: label match (SPARQL), the linked entities' neighborhoods, `urn:llm:ask` over their passages, then the citation check; claims as `oa:` annotations with quote and position selectors; abstains when nothing is grounded. The question-addressed `answer` below generalizes it to prose sources | **live** (ledger #3888) |
-| trail annotation and its components | `urn:knowledge:trail:corpus:{c}#claim-{digest}-{n}` with `-target`, `-quote` and `-position` suffixes for its components | output IRIs | the digest covers the topic, claim text, cited passage IRI, exact quote and character range; `n` is the claim's one-based position, distinguishing duplicates | **live** (in Turtle output) |
+| decision trail | `urn:knowledge:trail:corpus:{c}` (`topic=`, `nodes=`); the answer is `urn:knowledge:trail:corpus:{c}:topic:{digest}` (`{digest}` the hex BLAKE3 of the topic) | composition | over a structured corpus: label match (SPARQL), the linked entities' neighborhoods, `urn:llm:ask` over their passages, then the citation check; claims as `oa:` annotations with quote and position selectors; abstains when nothing is grounded. The question-addressed `answer` below generalizes it to prose sources | **live** (ledger #3888) |
+| trail annotation and its components | `urn:knowledge:trail:corpus:{c}:topic:{digest}#claim-{digest}-{n}` with `-target`, `-quote` and `-position` suffixes for its components | output IRIs | the digest covers the topic, claim text, cited passage IRI, exact quote and character range; `n` is the claim's one-based position, distinguishing duplicates | **live** (in Turtle output) |
 | disagreement | `urn:knowledge:disagreement:entity:{e}` | generic composer | SPARQL: functional properties with more than one value, each with its sources and their authority ranks; one shape shared with ikigai-judge, designed in [docs/design/disagreement.md](docs/design/disagreement.md) (ledger #3891) | planned, ledger #3859 |
 | question | `urn:knowledge:question:hash:{h}` | resource | the question text and its corpus, content-addressed | planned, ledger #3859 |
 | link | `urn:knowledge:link:question:{h}` | composition | the entities a question names: label match first (SPARQL), a model's draft only as residual | planned, ledger #3859 |
