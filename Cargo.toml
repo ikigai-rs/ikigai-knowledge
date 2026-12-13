@@ -59,18 +59,12 @@ ikigai-fs = "0.7.0"
 ikigai-conformance = "0.16.0"
 # The persistent-naming resolver, so a test shows an as-of passage's HTTP IRI answered with a
 # 302 by a `redirect` claim and its rule, then followed to the passage. A DEV-dependency
-# only: which resolver answers for a namespace is the operator's choice. 0.9.0 is the newest
-# release, on core 0.3, so the test runs it on `ikigai-core-03` below. ⚠ `"0.9.0"` is `<0.10.0`.
-ikigai-name = "0.9.0"
+# only: which resolver answers for a namespace is the operator's choice. 0.10.0 is its
+# core-0.5 release. ⚠ `"0.10.0"` is `<0.11.0`.
+ikigai-name = "0.10.0"
 # The SHACL validator a host binds at `urn:shacl:validate`, so the tests check a draft against
 # its ontology the way a host serves the check. A DEV-dependency only: this crate reaches it
-# through the kernel, by IRI. 0.6.1 is the newest release on core 0.3 (0.7 moved to core 0.4);
+# through the kernel, by IRI.
 # default features off is its core subset validator, which refuses by name any SHACL term it
-# does not implement. Still on core 0.3, so the tests run it on `ikigai-core-03` below and
-# bridge it as text. ⚠ `"0.6.1"` is `<0.7.0`.
-ikigai-shacl = { version = "0.6.1", default-features = false }
-# Test-only alias, the core 0.5 cascade: the OLD core that ikigai-name 0.9.0 and ikigai-shacl
-# 0.6.1 are built on. A test builds its own kernel on it, binds the old crate there and passes
-# data across as text, never as types, so the module's tests link one core of their own.
-# Waits for ikigai-name and ikigai-shacl on core 0.5: remove it then, and move both.
-ikigai-core-03 = { package = "ikigai-core", version = "0.3.5" }
+# does not implement. 0.8.1 is its core-0.5 release. ⚠ `"0.8.1"` is `<0.9.0`.
+ikigai-shacl = { version = "0.8.1", default-features = false }

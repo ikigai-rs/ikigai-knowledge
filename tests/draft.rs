@@ -91,7 +91,7 @@ fn host_with(
         Arc::new(ikigai_knowledge::space_with_verdicts(kept)),
         Arc::new(mount(scratch)),
         Arc::new(llm),
-        Arc::new(shacl_bridge()),
+        Arc::new(ikigai_shacl::space()),
     ];
     if let Some(store) = store {
         spaces.push(Arc::new(ikigai_store::space(store)));
@@ -960,7 +960,7 @@ fn two_acts_at_once_never_drop_one() {
         Arc::new(ikigai_knowledge::space_with_verdicts(racing.clone())),
         Arc::new(mount(&scratch)),
         Arc::new(llm),
-        Arc::new(shacl_bridge()),
+        Arc::new(ikigai_shacl::space()),
     ];
     let kernel = Kernel::new(Arc::new(Fallback::new(spaces)));
     let alice = judge(&scratch, ALICE_PERSON);
@@ -1163,7 +1163,7 @@ fn a_reworded_refusal_keeps_the_scopes_the_caller_lacked() {
         Arc::new(ikigai_knowledge::space_with_verdicts(kept)),
         Arc::new(mount(&scratch)),
         Arc::new(llm),
-        Arc::new(shacl_bridge()),
+        Arc::new(ikigai_shacl::space()),
     ];
     let kernel = Kernel::new(Arc::new(Fallback::new(spaces)));
     let elsewhere = Capability::scoped([
