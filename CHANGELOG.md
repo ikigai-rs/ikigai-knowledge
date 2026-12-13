@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Tests
+
+- The core 0.5 cascade's test-only aliases are gone: ikigai-name 0.10.0 and ikigai-shacl 0.8.1 are
+  bound directly on core 0.5 again, with no `ikigai-core-03` alias or SHACL bridge (ledger
+  number 4651).
+
 ### Minor
 
 - Each topic's trail answer has its own name, `urn:knowledge:trail:corpus:{c}:topic:{digest}`,
