@@ -11,12 +11,14 @@
 //! - freshness: a write on the peer is read at once, because the host caches nothing a
 //!   mount answered; a write on the local store cuts the cached answer by its thread.
 //! - cost: a graph list and a neighborhood over a local store and over the peer, with the
-//!   mount's contract memo held and off, printed (`cargo test --test peer -- --nocapture`),
+//!   mount's contract memo held and off, printed
+//!   (`cargo test -p ikigai-knowledge-peer-tests --test peer -- --nocapture`),
 //!   never asserted, since a timing is not a fact about the code. The wire calls the peer
 //!   answers per read ARE asserted.
 //! - failure: with the peer's door drained, a caller sees a typed `Timeout` or `Unavailable`
 //!   and nothing of it is cached.
 
+#[path = "../../../tests/common/mod.rs"]
 mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};

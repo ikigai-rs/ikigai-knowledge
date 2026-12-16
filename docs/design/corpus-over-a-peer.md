@@ -19,6 +19,8 @@ Each question can be answered in a line. The recommendation comes first. Decisio
 are consequences of D that the note would otherwise decide without asking. Decision 16 is a
 consequence of the test's dev-dependency.
 
+Decided 2026-12-16: every recommendation below was accepted.
+
 1. **Which design?** Recommend **D**: a source declaration names the store its graphs are in,
    `knowledge:storeBase <urn:peer:iki:store:>`, the way `knowledge:documentBase` names where a
    source's documents are (section 4). The others are A (a corridor binds the store), B
@@ -107,11 +109,11 @@ consequence of the test's dev-dependency.
     that is any IRI (a base not ending in `:` or `/` would concatenate into a different name,
     at the cost of a surprise), and a list that shows each graph's base (a second column, at
     the cost of changing the list's shape for every reader and exposing a host-local prefix).
-16. **`rust-version`: raise it from 1.88 to 1.89, or keep 1.88?** Recommend keep 1.88: move
-    `tests/peer.rs` into an unpublished crate of its own in this repository (`publish = false`,
-    a workspace member), which carries the dev-dependency that needs 1.89 (`ikigai-resolve`
-    0.8.0). The published 0.1.2 is at 1.88, and nothing in the library needs 1.89. The
-    alternative is raising it, as this pull request does today.
+16. **`rust-version`: raise it from 1.88 to 1.89, or keep 1.88?** Decided: kept at 1.88.
+    `tests/peer.rs` moved into `crates/peer-tests/`, the unpublished workspace member
+    `ikigai-knowledge-peer-tests` (`publish = false`, `rust-version = "1.89"`), which carries
+    the dev-dependencies only the peer test needs (`ikigai-quic`, `ikigai-resolve` 0.8.0, which
+    needs 1.89, and `ikigai-vocab`). Nothing in the published library needs 1.89.
 
 What no option does: none has this module WRITE the far store. An override mount forwards the
 near host's own store writes to the peer, whoever issues them. `ikigai-store`'s own doc names a
