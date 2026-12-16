@@ -5,8 +5,9 @@ edition = "2021"
 # 1.89: ikigai-resolve 0.8.0 (the mount a host composes a peer with) requires it, and no
 # release of it on core 0.5 supports 1.88. This crate is never published, so its toolchain
 # floor never reaches the library, which stays at 1.88 (docs/design/corpus-over-a-peer.md,
-# decision 16). CI's shared MSRV job checks this member at 1.89; ci.yml checks the library
-# at 1.88.
+# decision 16). CI's shared MSRV job runs the whole workspace at the highest rust-version a
+# member declares, so it checks this member at 1.89; the library at 1.88 is
+# `cargo +1.88 clippy -p ikigai-knowledge --all-targets` and `cargo +1.88 test -p ikigai-knowledge`.
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 description = "The peer test of ikigai-knowledge: a corpus whose graphs live in a peer host's store, two kernels in one test process. Never published."
