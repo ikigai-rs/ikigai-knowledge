@@ -68,3 +68,8 @@ ikigai-name = "0.10.0"
 # default features off is its core subset validator, which refuses by name any SHACL term it
 # does not implement. 0.8.1 is its core-0.5 release. ⚠ `"0.8.1"` is `<0.9.0`.
 ikigai-shacl = { version = "0.8.1", default-features = false }
+
+# The peer test (docs/design/corpus-over-a-peer.md, decision 16) lives in an unpublished member
+# of its own, so its dev-dependency that needs Rust 1.89 never raises this crate's rust-version.
+[workspace]
+members = ["crates/peer-tests"]
