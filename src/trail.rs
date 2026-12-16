@@ -33,6 +33,11 @@ use crate::{check_name, FS_READ, SOURCE_READ, VOCABULARY_NAMESPACE, XSD_STRING};
 
 /// The IRI template a decision trail is served at.
 pub const TRAIL_TEMPLATE: &str = "urn:knowledge:trail:corpus:{c}";
+/// The IRI template of one topic's trail answer: the corpus, then the topic's partition keyed by
+/// the hex BLAKE3 of the topic text exactly as given. This is the answer's own IRI, the subject
+/// of its `abstained`, `removedClaims` and `truncated` statements. The digest is not the
+/// topic: the request still carries `topic=`, and a digest that is not the topic's is refused.
+pub const TRAIL_TOPIC_TEMPLATE: &str = "urn:knowledge:trail:corpus:{c}:topic:{digest}";
 /// The IRI prefix of [`TRAIL_TEMPLATE`].
 pub const TRAIL_PREFIX: &str = "urn:knowledge:trail:corpus:";
 /// The decision trail endpoint's description id.
@@ -57,6 +62,7 @@ pub const ABSTAINED: &str = "https://ikigai-rs.dev/ns/knowledge#abstained";
 /// On an answer's own IRI: how many of the draft's claims the citation check removed.
 pub const REMOVED_CLAIMS: &str = "https://ikigai-rs.dev/ns/knowledge#removedClaims";
 
+const DCTERMS_IS_PART_OF: &str = "http://purl.org/dc/terms/isPartOf";
 const DCTERMS_TITLE: &str = "http://purl.org/dc/terms/title";
 const RDFS_LABEL: &str = "http://www.w3.org/2000/01/rdf-schema#label";
 const SKOS_PREF_LABEL: &str = "http://www.w3.org/2004/02/skos/core#prefLabel";
@@ -94,23 +100,51 @@ struct Claim {
     end: usize,
 }
 
-/// The endpoint at [`TRAIL_TEMPLATE`].
+/// The IRI of the answer to `topic` over `corpus`: [`TRAIL_TOPIC_TEMPLATE`] expanded, the
+/// digest being the hex BLAKE3 of the topic text exactly as given (after the trim a request's
+/// `topic=` gets).
+pub fn trail_answer_iri(corpus: &str, topic: &str) -> String {
+    format!(
+        "{TRAIL_PREFIX}{corpus}:topic:{}",
+        blake3::hash(topic.as_bytes()).to_hex()
+    )
+}
+
+/// The endpoint at [`TRAIL_TOPIC_TEMPLATE`], and at [`TRAIL_TEMPLATE`] for one release: there it
+/// answers the same graph, with the keyed IRI as its subject.
 pub(crate) struct TrailEndpoint;
 
 #[async_trait]
 impl Endpoint for TrailEndpoint {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
-        let corpus = inv
+        let bound = inv
             .bindings
             .get("c")
-            .ok_or_else(|| Error::MissingArgument("c".to_string()))?
-            .to_string();
+            .ok_or_else(|| Error::MissingArgument("c".to_string()))?;
+        // `{c}` of the one bound template also matches the keyed name's tail, so the keyed
+        // name is split here: the corpus, then the digest that keys the topic.
+        let (corpus, digest) = match bound.split_once(":topic:") {
+            Some((c, d)) => (c.to_string(), Some(d.to_string())),
+            None => (bound.to_string(), None),
+        };
         check_name("corpus", &corpus)?;
         let topic = topic_arg(inv)?;
         let budget = nodes_arg(inv)?;
         let face = trail_face(inv)?;
+        let keyed = trail_answer_iri(&corpus, &topic);
+        if let Some(digest) = digest {
+            if keyed.rsplit(':').next() != Some(digest.as_str()) {
+                return Err(Error::InvalidArgument {
+                    name: "topic".to_string(),
+                    detail: format!(
+                        "the name keys the answer by the digest {digest}, which is not the \
+                         digest of the topic given; ask {keyed}"
+                    ),
+                });
+            }
+        }
         let answer = Answer {
-            iri: inv.request.target.as_str().to_string(),
+            iri: keyed,
             topic: topic.clone(),
             ..Answer::default()
         };
@@ -167,7 +201,13 @@ impl Endpoint for TrailEndpoint {
                  abstains. text/plain by default, as=text/turtle for Web Annotations with \
                  quote and position selectors. Takes urn:cap:knowledge:read:corpus:name:{c}; \
                  a graph you hold no urn:cap:store:read:graph:<iri> for is never read, and the \
-                 draft is asked under your urn:cap:llm:use:<provider>.",
+                 draft is asked under your urn:cap:llm:use:<provider>. Each topic's answer is \
+                 its own resource, urn:knowledge:trail:corpus:{c}:topic:{digest}, {digest} the \
+                 hex BLAKE3 of the topic text as given: the subject of knowledge:abstained, \
+                 knowledge:removedClaims and knowledge:truncated, and what every annotation is \
+                 dcterms:isPartOf. It is asked with topic= too, and a {digest} that is not the \
+                 topic's is refused. For one release urn:knowledge:trail:corpus:{c} with \
+                 topic= answers the same graph, with the keyed subject.",
             )
             .verb(Verb::Source)
             .verb(Verb::Meta)
@@ -178,7 +218,12 @@ impl Endpoint for TrailEndpoint {
             .requires(LLM_USE)
             .input(
                 ArgSpec::new("c")
-                    .summary("the corpus's name: the file knowledge/corpus/{c}.ttl")
+                    .summary(
+                        "the corpus's name: the file knowledge/corpus/{c}.ttl; on the keyed \
+                         name urn:knowledge:trail:corpus:{c}:topic:{digest} it is followed by \
+                         :topic: and the hex BLAKE3 of topic=, refused when that digest is not \
+                         the topic's",
+                    )
                     .class(XSD_STRING)
                     .binding(),
             )
@@ -463,8 +508,9 @@ impl Answer {
             Face::Text => (TEXT, self.to_text().into_bytes()),
             Face::Turtle => (TURTLE, self.to_turtle()?),
         };
-        // A model drafted it, so it is never served from a cache: no `.cacheable()`.
-        Ok(Representation::new(ReprType::new(media), bytes))
+        // Each topic is its own name, so its own cache entry; the answer hangs from the
+        // threads of what it read.
+        Ok(Representation::new(ReprType::new(media), bytes).cacheable())
     }
 
     fn to_text(&self) -> String {
@@ -510,12 +556,18 @@ impl Answer {
             let n = i + 1;
             let digest = claim_digest(&self.topic, c).to_hex();
             let claim_iri = format!("{}#claim-{digest}-{n}", self.iri);
+            let part_of = Triple::new(
+                node(claim_iri.clone())?,
+                p(DCTERMS_IS_PART_OF),
+                answer.clone(),
+            );
             let target = node(format!("{claim_iri}-target"))?;
             let quote = node(format!("{claim_iri}-quote"))?;
             let position = node(format!("{claim_iri}-position"))?;
             let ann = node(claim_iri)?;
             let source = node(c.cite.clone())?;
             triples.extend([
+                part_of,
                 Triple::new(ann.clone(), p(RDF_TYPE), oa("Annotation")),
                 Triple::new(ann.clone(), oa("motivatedBy"), oa("describing")),
                 Triple::new(

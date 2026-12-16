@@ -26,11 +26,20 @@ blake3 = "1"
 # ⚠ `"0.3.5"` is `<0.4.0` and `"0.2.5"` is `<0.3.0`.
 oxrdf = "0.3.5"
 oxttl = "0.2.5"
+# The ecosystem's one triple-term depth scan (`check_turtle_nesting`), read before every
+# Turtle and N-Triples parse here, so a nested `<<( … )>>` cannot overflow a door's stack
+# (ledger #4804). Default features off: the scans alone, without oxrdfio or transreption.
+# ⚠ `"0.7.0"` is `<0.8.0`.
+ikigai-rdf = { version = "0.7.0", default-features = false }
 
 # oxrdf draws on `rand` for blank-node ids; on wasm32-unknown-unknown its entropy comes from
 # the JS host (ikigai-inquiry and ikigai-rdf do the same). This crate never mints a blank node.
 [target.'cfg(target_family = "wasm")'.dependencies]
 getrandom = { version = "0.3", features = ["wasm_js"] }
+
+# oxrdf 0.3.6 -> rand 0.10 -> getrandom 0.4 needs wasm_js on wasm32-unknown-unknown.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 
 [dev-dependencies]
 futures = "0.3"
@@ -50,21 +59,15 @@ ikigai-fs = "0.7.0"
 ikigai-conformance = "0.16.0"
 # The persistent-naming resolver, so a test shows an as-of passage's HTTP IRI answered with a
 # 302 by a `redirect` claim and its rule, then followed to the passage. A DEV-dependency
-# only: which resolver answers for a namespace is the operator's choice. 0.9.0 is the newest
-# release, on core 0.3, so the test runs it on `ikigai-core-03` below. ⚠ `"0.9.0"` is `<0.10.0`.
-ikigai-name = "0.9.0"
+# only: which resolver answers for a namespace is the operator's choice. 0.10.0 is its
+# core-0.5 release. ⚠ `"0.10.0"` is `<0.11.0`.
+ikigai-name = "0.10.0"
 # The SHACL validator a host binds at `urn:shacl:validate`, so the tests check a draft against
 # its ontology the way a host serves the check. A DEV-dependency only: this crate reaches it
-# through the kernel, by IRI. 0.6.1 is the newest release on core 0.3 (0.7 moved to core 0.4);
+# through the kernel, by IRI.
 # default features off is its core subset validator, which refuses by name any SHACL term it
-# does not implement. Still on core 0.3, so the tests run it on `ikigai-core-03` below and
-# bridge it as text. ⚠ `"0.6.1"` is `<0.7.0`.
-ikigai-shacl = { version = "0.6.1", default-features = false }
-# Test-only alias, the core 0.5 cascade: the OLD core that ikigai-name 0.9.0 and ikigai-shacl
-# 0.6.1 are built on. A test builds its own kernel on it, binds the old crate there and passes
-# data across as text, never as types, so the module's tests link one core of their own.
-# Waits for ikigai-name and ikigai-shacl on core 0.5: remove it then, and move both.
-ikigai-core-03 = { package = "ikigai-core", version = "0.3.5" }
+# does not implement. 0.8.1 is its core-0.5 release. ⚠ `"0.8.1"` is `<0.9.0`.
+ikigai-shacl = { version = "0.8.1", default-features = false }
 
 # The peer test (docs/design/corpus-over-a-peer.md, decision 16) lives in an unpublished member
 # of its own, so its dev-dependency that needs Rust 1.89 never raises this crate's rust-version.

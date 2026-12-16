@@ -289,6 +289,15 @@ pub fn trail_quads() -> String {
 /// A stand-in for ikigai-llm's `urn:llm:ask`: answers `reply`, and records every prompt it
 /// was given, so a test can see exactly what the model saw.
 pub fn llm_stub(reply: &str) -> (EndpointSpace, Arc<std::sync::Mutex<Vec<String>>>) {
+    llm_stub_with(reply, false)
+}
+
+/// [`llm_stub`], whose answer is `.cacheable()` when `cached`: a model door that holds its
+/// answers, so the cache holds what is drafted over it.
+pub fn llm_stub_with(
+    reply: &str,
+    cached: bool,
+) -> (EndpointSpace, Arc<std::sync::Mutex<Vec<String>>>) {
     use ikigai_core::{Description, FnEndpoint, ReprType};
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let record = seen.clone();
@@ -300,10 +309,8 @@ pub fn llm_stub(reply: &str) -> (EndpointSpace, Arc<std::sync::Mutex<Vec<String>
             .lock()
             .unwrap()
             .push(format!("{system}\n---\n{prompt}"));
-        Ok(Representation::new(
-            ReprType::new("text/plain"),
-            reply.clone().into_bytes(),
-        ))
+        let answer = Representation::new(ReprType::new("text/plain"), reply.clone().into_bytes());
+        Ok(if cached { answer.cacheable() } else { answer })
     })
     .with_description(
         Description::new("llm-stub")
@@ -343,100 +350,53 @@ pub fn trail_kernel(scratch: &Scratch, llm: EndpointSpace) -> Kernel {
     Kernel::new(Arc::new(Fallback::new(spaces)))
 }
 
-/// Test-only bridge, the core 0.5 cascade: waits for ikigai-shacl on core 0.5. Remove it then
-/// (and the `ikigai-core-03` alias) and bind `ikigai_shacl::space()` in the host's kernel.
-///
-/// ikigai-shacl 0.6.1 is built on core 0.3, so it cannot be bound in this crate's core-0.5
-/// kernel. This space binds `urn:shacl:validate` on core 0.5 and forwards each request's
-/// arguments, as bytes, to a kernel of ikigai-core 0.3 (`ikigai-core-03`) that serves
-/// ikigai-shacl: data crosses as text, never as a core type. The module calls the validator
-/// with every argument inline (`data`, `shapes`, `as`), so nothing is resolved by reference
-/// on the far side, and the far side's refusal comes back through its JSON face.
-pub fn shacl_bridge() -> EndpointSpace {
-    let old = ikigai_core_03::Kernel::new(Arc::new(ikigai_shacl::space()));
-    EndpointSpace::new().bind(
-        UriTemplate::parse("urn:shacl:validate").unwrap(),
-        ShaclBridge(old),
-    )
+// ------------------------------------------------------------------ deep RDF (ledger #4804)
+
+/// The refusal every bounded parse words, in part: the sentence README and ACCESSIBILITY.md
+/// name.
+pub const TOO_DEEP: &str = "nests its RDF triple terms more than 64 deep";
+
+/// An RDF 1.2 triple term nested `depth` levels deep: far past the bound, and deep enough to
+/// overflow a 2 MiB stack when an unbounded parser copies it.
+pub fn nested(depth: usize) -> String {
+    "<<( <urn:x:s> <urn:x:p> ".repeat(depth) + "<urn:x:o>" + &" )>>".repeat(depth)
 }
 
-/// Is `shapes` a resource reference, as ikigai-shacl 0.6.1 tells it from inline Turtle?
-fn is_reference(shapes: &str) -> bool {
-    let t = shapes.trim_start();
-    !(t.starts_with('@')
-        || t.starts_with('<')
-        || t.starts_with('#')
-        || t.starts_with("_:")
-        || t.chars().any(char::is_whitespace))
+/// One statement whose object is [`nested`] 20,000 deep (about 600 KB).
+pub fn deep_statement() -> String {
+    format!("<urn:x:a> <urn:x:p> {} .\n", nested(20_000))
 }
 
-/// The endpoint [`shacl_bridge`] binds: the core-0.3 kernel that serves ikigai-shacl.
-pub struct ShaclBridge(ikigai_core_03::Kernel);
+/// The environment variable that tells the test binary it is the child [`on_a_small_stack`]
+/// spawned.
+const DEEP_CHILD: &str = "IKIGAI_KNOWLEDGE_DEEP_CHILD";
 
-#[async_trait::async_trait]
-impl ikigai_core::Endpoint for ShaclBridge {
-    async fn invoke(&self, inv: &ikigai_core::Invocation<'_>) -> Result<Representation, Error> {
-        use ikigai_core_03 as old;
-        let mut ask = old::Request::new(
-            old::Verb::Source,
-            old::Iri::parse("urn:shacl:validate").expect("an IRI"),
-        );
-        for name in ["data", "shapes", "as"] {
-            if !inv.request.args.contains_key(name) {
-                continue;
-            }
-            let mut text = inv.inline_str(name)?.as_bytes().to_vec();
-            // ikigai-shacl reads a `shapes` that is one IRI, no whitespace, as a reference and
-            // sources it through ITS kernel. The resource lives in this one, so the bridge
-            // sources it here, under the caller's capability (a sub-request, so a dependency
-            // too), and sends its Turtle across inline.
-            if name == "shapes" {
-                let value = inv.inline_str(name)?;
-                if is_reference(value) {
-                    let iri = Iri::parse(value)
-                        .map_err(|e| Error::Endpoint(format!("shapes `{value}`: {e}")))?;
-                    text = inv.source(&iri).await?.bytes;
-                }
-            }
-            ask = ask.with_arg(name, old::ArgRef::Inline(text));
-        }
-        let got = self.0.issue(ask, &old::Capability::root()).await;
-        match got {
-            Ok(answer) => Ok(Representation::new(
-                ikigai_core::ReprType::new(answer.repr_type.to_string()),
-                answer.bytes,
-            )),
-            Err(refused) => Err(Error::from_json(&refused.to_json())?),
-        }
+/// Run `case` in a CHILD PROCESS on a thread with a 2 MiB stack (a door's request stack), so
+/// a stack overflow, which aborts the process and cannot be caught, fails this test's
+/// assertion instead of the whole suite. `test` is the calling test's own name: the child is
+/// this binary, re-run with `--exact test`. `case` returns normally only when the deep input
+/// was refused; the parent then reads its marker line.
+pub fn on_a_small_stack(test: &str, case: fn()) {
+    if std::env::var(DEEP_CHILD).as_deref() == Ok(test) {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(case)
+            .expect("a 2 MiB thread")
+            .join()
+            .expect("the case on a 2 MiB thread");
+        println!("deep refused: {test}");
+        return;
     }
-
-    /// ikigai-shacl's own id, so the conformance suite inherits it as it did, with the
-    /// arguments the module sends.
-    fn describe(&self) -> ikigai_core::Description {
-        use ikigai_core::{ArgSpec, Description};
-        let text = "http://www.w3.org/2001/XMLSchema#string";
-        Description::new("shacl-validate")
-            .title("SHACL validate (bridged)")
-            .summary("ikigai-shacl 0.6.1 on core 0.3, reached through a text bridge in a test.")
-            .verb(Verb::Source)
-            .verb(Verb::Meta)
-            .input(
-                ArgSpec::new("data")
-                    .summary("the data graph, as Turtle")
-                    .class(text),
-            )
-            .input(
-                ArgSpec::new("shapes")
-                    .summary("the shapes graph, as Turtle")
-                    .class(text),
-            )
-            .input(
-                ArgSpec::new("as")
-                    .summary("the report's media type")
-                    .class(text)
-                    .optional(),
-            )
-            .output("text/turtle")
-            .output("application/json")
-    }
+    let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(DEEP_CHILD, test)
+        .output()
+        .expect("the child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains(&format!("deep refused: {test}\n")),
+        "the child failed ({:?}): {stdout}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

@@ -233,6 +233,10 @@ pub(crate) async fn construct(
         .with_arg("query", ArgRef::Inline(query.as_bytes().to_vec()))
         .with_arg("as", ArgRef::Inline(NTRIPLES.as_bytes().to_vec()));
     let repr = inv.issue(request).await?;
+    crate::depth::depth_bounded(&repr.bytes, "the store's N-Triples answer")
+        .map_err(Error::Endpoint)?;
+    // A collected `Result` stops at the parser's first error, as the depth scan requires:
+    // oxttl's N-Triples parser would otherwise resume on the next line.
     NTriplesParser::new()
         .for_slice(&repr.bytes)
         .map(|t| t.map_err(|e| Error::Endpoint(format!("the store's N-Triples: {e}"))))

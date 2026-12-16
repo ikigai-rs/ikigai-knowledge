@@ -319,6 +319,8 @@ impl Endpoint for OntologyEndpoint {
         // Shapes name their property shapes with blank nodes, as SHACL is written, so the
         // file is parsed (to refuse a malformed one, and resolve `<>`), each blank node named,
         // and written back.
+        crate::depth::depth_bounded(text.as_bytes(), &format!("{what}: {path}"))
+            .map_err(Error::Endpoint)?;
         let base = format!("{ONTOLOGY_PREFIX}{name}");
         let mut parser = TurtleParser::new()
             .with_base_iri(base.as_str())
@@ -337,6 +339,7 @@ impl Endpoint for OntologyEndpoint {
             });
             NamedNode::new_unchecked(format!("{base}#node-{}", at + 1))
         };
+        // Stops at the parser's first error (`?`), as the depth scan requires.
         for triple in parser.by_ref() {
             let t = triple
                 .map_err(|e| Error::Endpoint(format!("{what}: {path} is not valid Turtle: {e}")))?;
@@ -565,7 +568,7 @@ pub(crate) async fn run_draft(
         cut: false,
     };
     let reply = ask(inv, &out, &told).await?;
-    let Some(parsed) = parse_reply(&reply) else {
+    let Some(parsed) = parse_reply(&reply)? else {
         out.unreadable = true;
         return Ok(out);
     };
@@ -616,8 +619,9 @@ async fn ask(inv: &Invocation<'_>, draft: &Draft, told: &str) -> Result<String> 
 }
 
 /// The model's reply as statements, or `None` when it is not Turtle. A reply fenced as a
-/// code block is read inside the fence.
-fn parse_reply(reply: &str) -> Option<Vec<Triple>> {
+/// code block is read inside the fence. A reply nesting triple terms past the depth bound is
+/// refused in words, never parsed.
+fn parse_reply(reply: &str) -> Result<Option<Vec<Triple>>> {
     let body = reply.trim();
     let body = match body.strip_prefix("```") {
         Some(rest) => {
@@ -626,10 +630,13 @@ fn parse_reply(reply: &str) -> Option<Vec<Triple>> {
         }
         None => body,
     };
-    TurtleParser::new()
+    crate::depth::depth_bounded(body.as_bytes(), &format!("the reply of {LLM_ASK}"))
+        .map_err(Error::Endpoint)?;
+    // A collected `Result` stops at the parser's first error, as the depth scan requires.
+    Ok(TurtleParser::new()
         .for_slice(body.as_bytes())
         .collect::<std::result::Result<Vec<_>, _>>()
-        .ok()
+        .ok())
 }
 
 /// The statements no graph of the corpus the caller may read already states.
@@ -720,6 +727,9 @@ async fn violations(
         }
         Err(e) => return Err(e),
     };
+    crate::depth::depth_bounded(&repr.bytes, &format!("{SHACL_VALIDATE}'s report"))
+        .map_err(Error::Endpoint)?;
+    // A collected `Result` stops at the parser's first error, as the depth scan requires.
     let report = TurtleParser::new()
         .for_slice(&repr.bytes)
         .collect::<std::result::Result<Vec<_>, _>>()

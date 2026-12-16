@@ -9,7 +9,9 @@ mod common;
 
 use common::*;
 use ikigai_core::{Capability, Error, Kernel, Verb};
-use ikigai_knowledge::{corpus_scope, source_scope, TRAIL_PREFIX, TRAIL_TEMPLATE};
+use ikigai_knowledge::{
+    corpus_scope, source_scope, trail_answer_iri, TRAIL_PREFIX, TRAIL_TEMPLATE,
+};
 use ikigai_store::cap_read_graph;
 
 const ABSTAINED: &str = "<https://ikigai-rs.dev/ns/knowledge#abstained>";
@@ -117,7 +119,7 @@ fn the_turtle_face_is_web_annotations_with_quote_and_position_selectors() {
         .collect::<Result<_, _>>()
         .expect("valid Turtle");
     let nt: String = triples.iter().map(|t| format!("{t} .\n")).collect();
-    let answer = format!("{TRAIL_PREFIX}work");
+    let answer = trail_answer_iri("work", "oxigraph");
     let oa = "http://www.w3.org/ns/oa#";
     let target_for = |source: &str| {
         triples
@@ -457,4 +459,150 @@ fn an_exact_quote_keeps_its_literal_quotation_marks_in_turtle() {
         ),
         "{turtle}"
     );
+}
+
+fn knowledge_subjects(
+    kernel: &Kernel,
+    topic: &str,
+    cap: &Capability,
+) -> std::collections::BTreeSet<String> {
+    let t = trail(kernel, topic, Some("text/turtle"), cap).unwrap();
+    oxttl::TurtleParser::new()
+        .for_slice(t.as_bytes())
+        .map(Result::unwrap)
+        .filter(|t| {
+            t.predicate
+                .as_str()
+                .starts_with("https://ikigai-rs.dev/ns/knowledge#")
+        })
+        .map(|t| t.subject.to_string())
+        .collect()
+}
+
+#[test]
+fn answers_to_different_topics_are_different_nodes() {
+    let (s, kernel, _) = setup("trail-answer-identity", &mixed_draft());
+    let cap = grants(&s, &[DEFAULT]);
+    let a = knowledge_subjects(&kernel, "oxigraph", &cap);
+    let b = knowledge_subjects(&kernel, "nothing-matches-this", &cap);
+    assert!(a.is_disjoint(&b), "{a:?} {b:?}");
+    assert_eq!(
+        a.into_iter().collect::<Vec<_>>(),
+        vec![format!("<{}>", trail_answer_iri("work", "oxigraph"))]
+    );
+}
+
+#[test]
+fn the_keyed_name_is_stable_and_every_annotation_links_to_it() {
+    let (s, kernel, _) = setup("trail-answer-name", &mixed_draft());
+    let cap = grants(&s, &[DEFAULT]);
+    let iri = trail_answer_iri("work", "oxigraph");
+    assert_eq!(iri, trail_answer_iri("work", "oxigraph"));
+    assert_ne!(iri, trail_answer_iri("work", "Oxigraph"));
+    let digest = blake3::hash(b"oxigraph").to_hex();
+    assert_eq!(
+        iri,
+        format!("urn:knowledge:trail:corpus:work:topic:{digest}")
+    );
+    let ttl = trail(&kernel, "oxigraph", Some("text/turtle"), &cap).unwrap();
+    let triples: Vec<_> = oxttl::TurtleParser::new()
+        .for_slice(ttl.as_bytes())
+        .map(Result::unwrap)
+        .collect();
+    let annotations: Vec<_> = triples
+        .iter()
+        .filter(|t| t.predicate.as_str() == "http://www.w3.org/ns/oa#hasTarget")
+        .map(|t| t.subject.to_string())
+        .collect();
+    assert!(!annotations.is_empty());
+    for a in annotations {
+        assert!(a.starts_with(&format!("<{iri}#claim-")), "{a}");
+        assert!(triples.iter().any(|t| t.subject.to_string() == a
+            && t.predicate.as_str() == "http://purl.org/dc/terms/isPartOf"
+            && t.object.to_string() == format!("<{iri}>")));
+    }
+    // The keyed name is itself addressable, and answers the same graph.
+    let keyed = issue(
+        &kernel,
+        request(
+            Verb::Source,
+            &iri,
+            &[("topic", "oxigraph"), ("as", "text/turtle")],
+        ),
+        &cap,
+    )
+    .map(|r| text(&r))
+    .unwrap();
+    assert_eq!(keyed, ttl);
+    // A digest that is not the topic's is refused.
+    let wrong = issue(
+        &kernel,
+        request(Verb::Source, &iri, &[("topic", "other")]),
+        &cap,
+    );
+    assert!(
+        matches!(wrong, Err(Error::InvalidArgument { .. })),
+        "{wrong:?}"
+    );
+}
+
+#[test]
+fn the_answer_is_cached_per_topic() {
+    // A cacheable model door, so the answer's own declaration is what decides: without
+    // `.cacheable()` on the answer it is held uncached however the model answers.
+    let s = Scratch::new("trail-answer-cache");
+    s.declare("ledger", LEDGER_SOURCE);
+    s.declare_corpus("work", WORK);
+    let (llm, _) = llm_stub_with(&mixed_draft(), true);
+    let kernel = trail_kernel(&s, llm);
+    let cap = grants(&s, &[DEFAULT]);
+    let ask = |topic: &str| {
+        request(
+            Verb::Source,
+            &format!("{TRAIL_PREFIX}work"),
+            &[("topic", topic)],
+        )
+    };
+    for topic in ["oxigraph", "nothing-matches-this"] {
+        assert!(
+            !kernel.is_cached(&ask(topic), &cap),
+            "{topic}: not yet asked"
+        );
+        let answer = issue(&kernel, ask(topic), &cap).unwrap();
+        assert_eq!(
+            answer.uncached_reason(),
+            None,
+            "{topic}: the answer is cacheable, abstaining or not"
+        );
+        assert!(
+            kernel.is_cached(&ask(topic), &cap),
+            "{topic}: held after one ask"
+        );
+    }
+    // Each topic is its own entry: a third topic is not served from either.
+    assert!(
+        !kernel.is_cached(&ask("Oxigraph"), &cap),
+        "another topic: another entry"
+    );
+    issue(&kernel, ask("Oxigraph"), &cap).unwrap();
+    assert!(kernel.is_cached(&ask("Oxigraph"), &cap));
+    assert!(
+        kernel.is_cached(&ask("oxigraph"), &cap),
+        "the first entry stands"
+    );
+}
+
+#[test]
+fn meta_describes_the_keyed_name() {
+    let (_s, kernel, _) = setup("trail-answer-meta", &mixed_draft());
+    let iri = trail_answer_iri("work", "oxigraph");
+    let described = kernel
+        .describe(&ikigai_core::Iri::parse(&iri).unwrap())
+        .expect("the keyed name is described");
+    let described = format!("{described:?}");
+    assert!(
+        described.contains("urn:knowledge:trail:corpus:{c}:topic:{digest}"),
+        "{described}"
+    );
+    assert!(described.contains("is refused"), "{described}");
 }
