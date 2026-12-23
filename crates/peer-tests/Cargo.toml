@@ -1,0 +1,36 @@
+[package]
+name = "ikigai-knowledge-peer-tests"
+version = "0.0.0"
+edition = "2021"
+# 1.89: ikigai-resolve 0.8.0 (the mount a host composes a peer with) requires it, and no
+# release of it on core 0.5 supports 1.88. This crate is never published, so its toolchain
+# floor never reaches the library, which stays at 1.88 (docs/design/corpus-over-a-peer.md,
+# decision 16). CI's shared MSRV job runs the whole workspace at the highest rust-version a
+# member declares, so it checks this member at 1.89; the library at 1.88 is
+# `cargo +1.88 clippy -p ikigai-knowledge --all-targets` and `cargo +1.88 test -p ikigai-knowledge`.
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+description = "The peer test of ikigai-knowledge: a corpus whose graphs live in a peer host's store, two kernels in one test process. Never published."
+publish = false
+
+[dev-dependencies]
+# The library under test, and the kernel it runs on: the same pin as the library's own.
+# ⚠ Under 0.x a caret is a range: `"0.5.7"` is `<0.6.0`.
+ikigai-knowledge = { path = "../.." }
+ikigai-core = "0.5.7"
+# The QUIC transport and the mount that puts a peer's kernel beside a host's own, so
+# `tests/peer.rs` runs a corpus over a store in ANOTHER kernel, two kernels in one test
+# process, and pins which store a corpus means today (docs/design/corpus-over-a-peer.md).
+# DEV-dependencies only: which peer a host mounts, and how, is the host's choice. Both are
+# on core 0.5. ⚠ `"0.7.0"` is `<0.8.0` and `"0.8.0"` is `<0.9.0`.
+ikigai-quic = "0.7.0"
+ikigai-resolve = "0.8.0"
+# The Meta renderer a real host's kernel has, so the test's peer answers a contract read and
+# the mount's contract memo can hold. 0.5.7 is on core 0.5.7. ⚠ `"0.5.7"` is `<0.6.0`.
+ikigai-vocab = "0.5.7"
+# What the library's shared test module (`../../tests/common/mod.rs`, included by path so the
+# peer test seeds the same ledger as every other test) links: the same pins as the root
+# manifest's dev-dependencies, which say why each is there.
+futures = "0.3"
+ikigai-store = "0.7.1"
+ikigai-fs = "0.7.0"
