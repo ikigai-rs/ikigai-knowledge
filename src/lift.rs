@@ -418,21 +418,12 @@ fn parse_rdf(bytes: &[u8], media: &'static str, base: &str, what: &str) -> Resul
     Ok(out)
 }
 
-/// How deep RDF this crate parses may nest RDF 1.2 triple terms and reified triples
-/// (`<<( … )>>`, `<< … >>`), counted once per `<<`: the ecosystem's one bound,
-/// `ikigai_rdf::MAX_TURTLE_NESTING`, the same number as ikigai-store's SPARQL nesting bound.
-/// oxttl copies a triple term recursively, once per level; `[`, `(` and `{` it parses with an
-/// explicit stack, so they are not counted.
-pub const RDF_DEPTH: usize = ikigai_rdf::MAX_TURTLE_NESTING;
+pub use crate::depth::RDF_DEPTH;
 /// The most bytes of RDF this crate parses from one lift, structure or document.
 pub const RDF_BYTES: usize = 8 * 1024 * 1024;
 
 /// Refuse RDF past [`RDF_BYTES`] or nesting triple terms past [`RDF_DEPTH`], in words, before
-/// any parse. The depth is `ikigai_rdf::check_turtle_nesting`, the ecosystem's one scan, which
-/// reads the text the way oxttl's lexer does (strings, IRIs, comments and `\`-escapes outside a
-/// string, such as a prefixed name's `ex:a\#b`). Its contract: every parse after it stops at
-/// the parser's FIRST error, which every parse in this crate does (`?` in the loop, or a
-/// collected `Result`).
+/// any parse. The depth is [`crate::depth`]'s one check, whose contract every parse after it keeps.
 pub(crate) fn rdf_bounded(bytes: &[u8], what: &str) -> Result<()> {
     if bytes.len() > RDF_BYTES {
         return Err(Error::Endpoint(format!(
@@ -441,14 +432,7 @@ pub(crate) fn rdf_bounded(bytes: &[u8], what: &str) -> Result<()> {
             bytes.len()
         )));
     }
-    // The scan decides only on ASCII bytes, so a lossy decode reads the same.
-    if ikigai_rdf::check_turtle_nesting(&String::from_utf8_lossy(bytes), "rdf").is_err() {
-        return Err(Error::Endpoint(format!(
-            "{what} nests its RDF triple terms more than {RDF_DEPTH} deep, the most this crate \
-             parses: it was refused before any parse; flatten the structure"
-        )));
-    }
-    Ok(())
+    crate::depth::depth_bounded(bytes, what).map_err(Error::Endpoint)
 }
 
 /// Refuse a mapping's answer past [`LIFT_STATEMENTS`], in words: the cap on a lift's OUTPUT.
