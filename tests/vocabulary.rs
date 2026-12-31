@@ -21,6 +21,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("src/revision.rs", include_str!("../src/revision.rs")),
     ("src/draft.rs", include_str!("../src/draft.rs")),
     ("src/verdict.rs", include_str!("../src/verdict.rs")),
+    ("src/lift.rs", include_str!("../src/lift.rs")),
 ];
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";

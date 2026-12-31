@@ -1,0 +1,5 @@
+# A source declaration as ikigai-knowledge 0.1.0's README wrote it.
+@prefix dcterms: <http://purl.org/dc/terms/> .
+
+<> dcterms:title "The work ledger" ;
+   dcterms:source <urn:iki:ledger:item> .

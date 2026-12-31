@@ -10,6 +10,15 @@
 
 ### Minor
 
+- A source declares how its documents are lifted, mapped, chosen and kept (ledger #4800):
+  `knowledge:lift`, `knowledge:mapping`, `knowledge:include` and `knowledge:mode`. New names:
+  `urn:knowledge:structure:document:{d}` (a document's structure) and
+  `urn:knowledge:lift:document:{d}` (the structure with the mapping applied). A `Sink` on
+  `urn:knowledge:graph:source:{s}` ingests a source into its one graph, lifting only what
+  changed, with its record at `urn:knowledge:record:source:{s}`. A document that cannot be
+  lifted is left out and counted. Bounds, refused in words: 10,000 statements a document,
+  10,000 documents an ingest, 8 MiB of RDF. A declaration with none of the new terms behaves
+  as before. New dependency: `globset`.
 - Each topic's trail answer has its own name, `urn:knowledge:trail:corpus:{c}:topic:{digest}`,
   `{digest}` the hex BLAKE3 of the topic text as given (ledger #4926). Before, every topic's
   answer was the one node `urn:knowledge:trail:corpus:{c}`, so answers to two topics made

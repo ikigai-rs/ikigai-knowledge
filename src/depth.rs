@@ -18,7 +18,7 @@
 /// How deep the RDF this crate parses may nest triple terms, counted once per `<<`:
 /// `ikigai_rdf::MAX_TURTLE_NESTING`, the same number as ikigai-store's SPARQL nesting bound.
 /// `[`, `(` and `{` are not counted: oxttl parses them with an explicit stack.
-pub(crate) const RDF_DEPTH: usize = ikigai_rdf::MAX_TURTLE_NESTING;
+pub const RDF_DEPTH: usize = ikigai_rdf::MAX_TURTLE_NESTING;
 
 /// `Err` with the refusal, in words, when `bytes` (Turtle, N-Triples or a fragment of either)
 /// nests triple terms past [`RDF_DEPTH`]; `what` names the text at the head of the sentence.

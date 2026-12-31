@@ -9,7 +9,7 @@
 <https://ikigai-rs.dev/ns/knowledge> a owl:Ontology ;
     rdfs:label "ikigai-knowledge vocabulary"@en ;
     rdfs:comment "Terms for grounded, cited answers over an organization's documents, served as ikigai resources."@en ;
-    owl:versionInfo "0.1.2" .
+    owl:versionInfo "0.1.3" .
 
 knowledge:truncated a rdf:Property ;
     rdfs:isDefinedBy <https://ikigai-rs.dev/ns/knowledge> ;
@@ -44,7 +44,7 @@ knowledge:documentBase a rdf:Property ;
 knowledge:revision a rdf:Property ;
     rdfs:isDefinedBy <https://ikigai-rs.dev/ns/knowledge> ;
     rdfs:label "revision"@en ;
-    rdfs:comment "On a passage as of a revision: the revision of the document whose text the passage is a range of, the BLAKE3 digest of that text in 64 lowercase hex digits. The passage's selectors count characters of that revision, not of the document's current text."@en ;
+    rdfs:comment "On a passage as of a revision: the revision of the document whose text the passage is a range of, the BLAKE3 digest of that text in 64 lowercase hex digits. The passage's selectors count characters of that revision, not of the document's current text. On a document in a source's ingest record (urn:knowledge:record:source:{s}): the revision its statements were last ingested from."@en ;
     rdfs:range xsd:string .
 
 knowledge:currentPassage a rdf:Property ;
@@ -146,7 +146,7 @@ knowledge:judgedPassage a rdf:Property ;
 knowledge:statements a rdf:Property ;
     rdfs:isDefinedBy <https://ikigai-rs.dev/ns/knowledge> ;
     rdfs:label "statements"@en ;
-    rdfs:comment "On a verdict's act: the statements it accepts, as N-Triples text: the draft's for an accept, the person's own for a correction."@en ;
+    rdfs:comment "On a verdict's act: the statements it accepts, as N-Triples text: the draft's for an accept, the person's own for a correction. On a document in a source's ingest record (urn:knowledge:record:source:{s}): the statements its lift contributed to the source's graph when last ingested, which the next ingest replaces or removes."@en ;
     rdfs:range xsd:string .
 
 knowledge:orphaned a rdf:Property ;
@@ -154,3 +154,48 @@ knowledge:orphaned a rdf:Property ;
     rdfs:label "orphaned"@en ;
     rdfs:comment "On a replayed verdict, with the value true: the passage it judged is gone or now holds other text, so it applies to nothing derived today. The verdict is kept, never dropped. Present only when orphaned."@en ;
     rdfs:range xsd:boolean .
+
+knowledge:lift a rdf:Property ;
+    rdfs:isDefinedBy <https://ikigai-rs.dev/ns/knowledge> ;
+    rdfs:label "lift"@en ;
+    rdfs:comment "On a source declaration: the IRI of a resource that answers a document's structure as RDF, given src= the document's IRI. Issued under the caller's capability. Absent: a document that is already RDF is its own lift, and any other has none."@en ;
+    rdfs:range rdfs:Resource .
+
+knowledge:mapping a rdf:Property ;
+    rdfs:isDefinedBy <https://ikigai-rs.dev/ns/knowledge> ;
+    rdfs:label "mapping"@en ;
+    rdfs:comment "On a source declaration: the IRI of a resource whose text is a SPARQL CONSTRUCT, run over each document's structure to give its lift. Read under the caller's capability. Absent: the lift is the structure."@en ;
+    rdfs:range rdfs:Resource .
+
+knowledge:include a rdf:Property ;
+    rdfs:isDefinedBy <https://ikigai-rs.dev/ns/knowledge> ;
+    rdfs:label "include"@en ;
+    rdfs:comment "On a source declaration: a glob over the paths under its documentBase, naming the documents ingest takes; * and ? match within one path segment, a ** segment any number of them. Several may be stated, and a document any one matches is taken. Absent: every document under the base."@en ;
+    rdfs:range xsd:string .
+
+knowledge:mode a rdf:Property ;
+    rdfs:isDefinedBy <https://ikigai-rs.dev/ns/knowledge> ;
+    rdfs:label "mode"@en ;
+    rdfs:comment "On a source declaration: how the store's copy of its documents relates to the files, knowledge:Mirror, knowledge:Seed or knowledge:Read. Recorded and answered by ingest, which never writes a file; enforced by whatever writes. Absent: knowledge:Read."@en ;
+    rdfs:range rdfs:Resource .
+
+knowledge:Mirror a rdfs:Resource ;
+    rdfs:isDefinedBy <https://ikigai-rs.dev/ns/knowledge> ;
+    rdfs:label "mirror"@en ;
+    rdfs:comment "The mode in which the store's copy follows the files, and a writer may write a change to the copy back to them."@en .
+
+knowledge:Seed a rdfs:Resource ;
+    rdfs:isDefinedBy <https://ikigai-rs.dev/ns/knowledge> ;
+    rdfs:label "seed"@en ;
+    rdfs:comment "The mode in which the files seed the store's copy, which is then edited as its own; no writer writes it back to the files."@en .
+
+knowledge:Read a rdfs:Resource ;
+    rdfs:isDefinedBy <https://ikigai-rs.dev/ns/knowledge> ;
+    rdfs:label "read"@en ;
+    rdfs:comment "The mode in which the files are only read: the store's copy follows them and nothing writes either back. The mode of a declaration that states none."@en .
+
+knowledge:liftedUnder a rdf:Property ;
+    rdfs:isDefinedBy <https://ikigai-rs.dev/ns/knowledge> ;
+    rdfs:label "lifted under"@en ;
+    rdfs:comment "On a source's own IRI in its ingest record (urn:knowledge:record:source:{s}): the BLAKE3 digest, in hexadecimal, of the lift, the mapping and the mapping's text its documents were last ingested under. A document settled at its current revision under the same digest is not lifted again."@en ;
+    rdfs:range xsd:string .
