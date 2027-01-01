@@ -582,6 +582,7 @@ async fn lift_checked(
     let query = read_mapping(inv, source, mapping).await?;
     let request = Request::new(Verb::Source, iri(SPARQL_CONSTRUCT)?)
         .with_arg("query", ArgRef::Inline(query.into_bytes()))
+        .with_arg("dataset", ArgRef::Inline(b"listed".to_vec()))
         .with_arg(
             "graph",
             ArgRef::Inline(format!("{STRUCTURE_PREFIX}{document}").into_bytes()),

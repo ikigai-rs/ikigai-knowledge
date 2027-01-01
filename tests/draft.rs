@@ -358,10 +358,12 @@ fn a_draft_leaves_out_what_the_corpus_already_states() {
     let scratch = setup("draft-corpus");
     scratch.declare("ledger", LEDGER_SOURCE);
     scratch.declare_corpus("work", WORK);
-    let reply =
-        format!("{REPLY}\n<{ITEM2}> <https://ikigai-rs.dev/ns/ledger#author> <{BRIAN}> .\n")
-            .replace("```turtle\n", "")
-            .replace("```", "");
+    let reply = format!(
+        "{REPLY}\n<{ITEM2}> <https://ikigai-rs.dev/ns/ledger#author> <{BRIAN}> .\n\
+                 <{SECRET}> <http://purl.org/dc/terms/title> \"Their Q4 migration\" .\n"
+    )
+    .replace("```turtle\n", "")
+    .replace("```", "");
     let (kernel, _) = host(&scratch, &reply, Some(seeded_store()));
     let mut scopes = reading(&scratch);
     scopes.extend([
@@ -381,6 +383,8 @@ fn a_draft_leaves_out_what_the_corpus_already_states() {
     )
     .map(|r| text(&r))
     .expect("the draft over the corpus");
+    // A match only in the unlisted acme graph must not suppress a draft statement.
+    assert!(with.contains(SECRET), "{with}");
     assert!(!with.contains(ITEM2), "the ledger already says it: {with}");
     assert!(
         with.contains("Left out 1 statement the corpus already states."),

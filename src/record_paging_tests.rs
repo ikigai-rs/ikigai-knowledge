@@ -119,6 +119,22 @@ fn sorted(text: &str) -> Vec<String> {
     lines
 }
 
+#[test]
+fn a_revision_outside_the_record_graph_does_not_count_as_a_recorded_document() {
+    let h = host("paging-listed");
+    let alias = document_iri("docs", "one.ttl");
+    write_store(
+        &h,
+        &source_graph("docs"),
+        &[format!(r#"<{alias}> <{REVISION}> "elsewhere" ."#)],
+    );
+    put(&h, "one.ttl", "<urn:test:s> <urn:test:p> <urn:test:o> .");
+    let first = ingest(&h).unwrap();
+    assert!(first.contains("added 1, replaced 0"), "{first}");
+    let again = ingest(&h).unwrap();
+    assert!(again.contains("unchanged 1"), "{again}");
+}
+
 /// Review 5, run 1. A record key is a chunk's subject and the SHA-256 of its whole literal.
 /// Twenty chunks under one subject (more than the 16 hex digits, so at least two share a first
 /// hash character) are read in ranges of about one chunk each: a key cut short of the whole

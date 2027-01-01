@@ -164,7 +164,8 @@ words, the tests pin those lines exactly, and this file says what has not been t
   saying no person has judged it).
 - **A document's lift and structure** (`urn:knowledge:lift:document:{d}`,
   `urn:knowledge:structure:document:{d}`): Turtle by default (the lift) and N-Triples, for
-  programs; people read them in an editor or through a client.
+  programs; people read them in an editor or through a client. A mapping reads only the
+  document's structure. `tests/lift.rs` checks the identity mapping's exact N-Triples against it.
 - **Ingest's answer** (a `Sink` on `urn:knowledge:graph:source:{s}`, `text/plain`): five
   lines, `ingest {s}: {n} document(s) into {graph}, mode {Mirror|Seed|Read}`, then
   `added {n}, replaced {n}, removed {n}, unchanged {n}`, then
