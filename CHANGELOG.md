@@ -36,6 +36,10 @@
 
 ### Patch
 
+- Ingest now checks the declared lift and mapping before removing documents, even when
+  nothing needs lifting. A missing grant returns `Denied` naming the scope and leaves both
+  the source and record graphs unchanged (ledger #5539).
+
 - Builds for wasm32 again on a fresh resolve.
 - RDF this crate parses is bounded in triple-term depth before the parse (ledger #4804): a
   person's correction (`content=`), a verdict read back from the host's verdict store, an

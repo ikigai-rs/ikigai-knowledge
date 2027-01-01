@@ -188,7 +188,9 @@ words, the tests pin those lines exactly, and this file says what has not been t
   naming the term and the length, and quoting only its first 64 characters); a
   declaration that states a new term twice or with the wrong kind of value, or an include that
   is not a glob (refused naming the file and the term); a caller without a grant ingest takes
-  (`Denied` naming every scope missing); a lift with a blank node, a source past 10000
+  (`Denied` naming every scope missing); a removal without the declared lift or mapping
+  grant (`Denied`, “removing documents from the source `{source}` takes `{scope}`”);
+  a lift with a blank node, a source past 10000
   documents, or a directory more than 32 below the base (refused, naming the directory and
   its depth, saying nothing was written and to move its files nearer the base); no SPARQL engine,
   lift or store in the kernel (`NotFound` saying what the host
@@ -371,6 +373,7 @@ and before any conformance claim.
 | 2026-12-07 | The engine's refusal of a mapped answer is an `Endpoint` refusal in this crate's words; a glob past 1024 bytes is refused; ingest's self-description lists what it leaves out as left out (ledger #4800) | `tests/lift.rs`: `an_engine_refusal_of_a_mapped_answer_refuses_the_ingest_with_a_kind_true_for_its_caller`, `a_glob_past_the_bound_matches_nothing_and_refuses_a_declaration`, the self-description test |
 | 2026-12-07 | A glob past 1024 bytes is quoted by its first 64 characters in the refusal; ingest's self-description names the engine's refusal; a mapping that does not parse refuses with the engine's syntax sentence (ledger #4800, review 12) | `tests/lift.rs`: `a_glob_past_the_bound_is_quoted_cut_in_the_refusal`, `a_mapping_that_does_not_parse_refuses_the_ingest_with_the_engines_syntax_sentence`, the self-description test |
 | 2026-12-11 | The depth refusal for RDF nesting triple terms more than 64 deep (ledger #4804) | `tests/draft.rs` and `tests/ledger.rs`: the six `a_deep_…_is_refused_on_a_small_stack` tests |
+| 2027-01-01 | Ingest names the grant missing for a removal (ledger #5539) | `tests/lift.rs` pins the exact sentence for both grants in `removals_require_the_declared_lift_and_mapping_without_lifting` |
 
 ## References
 

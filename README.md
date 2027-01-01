@@ -353,7 +353,13 @@ sink   urn:knowledge:graph:source:notes
   `knowledge:liftedUnder`: a digest of the declared lift, the declared mapping and the
   mapping's text. A document the record settled at its current revision under the same digest
   is not lifted: its recorded statements stand, so a no-change ingest lifts no document and
-  never calls the lift, so nothing checks the lift's grant. The skip does NOT notice a lift
+  never calls the lift. If any recorded document has left the source, ingest first checks
+  the caller's grants for the declared lift and mapping through `urn:kernel:actions` and
+  `urn:kernel:validate`. A missing grant refuses the entire ingest with `Denied` naming the
+  scope, before either resource runs or either graph changes. Both names answer only in a
+  kernel built with a Meta renderer (`Kernel::with_meta_renderer`); without one, an ingest
+  that would remove anything fails and removes nothing. An authorized ingest still
+  reads the mapping text for the fingerprint. The skip does NOT notice a lift
   whose answers change under the same IRI (measured: 0 lift calls, and the old statements
   stay), nor a new version of this crate or of the bundled vocabulary. To make every document
   lift again, change the declared lift or the declared mapping, or the mapping's text (each
