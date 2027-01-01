@@ -68,7 +68,6 @@ const TEXT: &str = "text/plain";
 const TURTLE: &str = "text/turtle";
 const OA: &str = "http://www.w3.org/ns/oa#";
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
-const XSD_NON_NEGATIVE: &str = "http://www.w3.org/2001/XMLSchema#nonNegativeInteger";
 
 /// The revision of a document whose text is `text`: its BLAKE3 digest, named with its
 /// algorithm: `blake3-` and 64 lowercase hex digits.
@@ -558,7 +557,6 @@ impl Target<'_> {
         };
         let p = |s: &str| NamedNode::new_unchecked(s);
         let oa = |local: &str| NamedNode::new_unchecked(format!("{OA}{local}"));
-        let count = |n: usize| Literal::new_typed_literal(n.to_string(), p(XSD_NON_NEGATIVE));
         let target = node(&self.iri)?;
         let quote = node(&format!("{}#quote", self.iri))?;
         let position = node(&format!("{}#position", self.iri))?;
@@ -571,7 +569,6 @@ impl Target<'_> {
                 Literal::new_simple_literal(self.revision),
             ),
             Triple::new(target.clone(), oa("hasSelector"), quote.clone()),
-            Triple::new(target.clone(), oa("hasSelector"), position.clone()),
             Triple::new(quote.clone(), p(RDF_TYPE), oa("TextQuoteSelector")),
             Triple::new(
                 quote.clone(),
@@ -593,11 +590,12 @@ impl Target<'_> {
                 Literal::new_simple_literal(self.suffix),
             ));
         }
-        triples.extend([
-            Triple::new(position.clone(), p(RDF_TYPE), oa("TextPositionSelector")),
-            Triple::new(position.clone(), oa("start"), count(self.start)),
-            Triple::new(position, oa("end"), count(self.end)),
-        ]);
+        triples.extend(crate::passage::position_triples(
+            target.clone(),
+            position,
+            self.start,
+            self.end,
+        ));
         if let Some(current) = &self.current {
             triples.push(Triple::new(target, p(CURRENT_PASSAGE), node(current)?));
         }

@@ -99,7 +99,6 @@ const SH_CONFORMS: &str = "http://www.w3.org/ns/shacl#conforms";
 const SH_FOCUS_NODE: &str = "http://www.w3.org/ns/shacl#focusNode";
 const XSD_BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
 const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
-const XSD_NON_NEGATIVE: &str = "http://www.w3.org/2001/XMLSchema#nonNegativeInteger";
 const TEXT: &str = "text/plain";
 const TURTLE: &str = "text/turtle";
 const TRIG: &str = "application/trig";
@@ -970,20 +969,8 @@ impl Draft {
                 node(self.passage.document.clone())?,
             ),
             Triple::new(target.clone(), oa("hasSelector"), quote.clone()),
-            Triple::new(target.clone(), oa("hasSelector"), position.clone()),
             Triple::new(quote.clone(), ty.clone(), oa("TextQuoteSelector")),
             Triple::new(quote, oa("exact"), Literal::new_simple_literal(&self.text)),
-            Triple::new(position.clone(), ty.clone(), oa("TextPositionSelector")),
-            Triple::new(
-                position.clone(),
-                oa("start"),
-                lit(&self.passage.start.to_string(), XSD_NON_NEGATIVE),
-            ),
-            Triple::new(
-                position,
-                oa("end"),
-                lit(&self.passage.end.to_string(), XSD_NON_NEGATIVE),
-            ),
             Triple::new(activity.clone(), ty, prov("Activity")),
             Triple::new(
                 activity.clone(),
@@ -1006,6 +993,12 @@ impl Draft {
                 Literal::new_simple_literal(&self.model),
             ),
         ];
+        meta.extend(crate::passage::position_triples(
+            target.clone(),
+            position,
+            self.passage.start,
+            self.passage.end,
+        ));
         if self.removed > 0 {
             meta.push(Triple::new(
                 annotation.clone(),

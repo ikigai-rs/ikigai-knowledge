@@ -71,7 +71,6 @@ const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const OA: &str = "http://www.w3.org/ns/oa#";
 const XSD_BOOLEAN: &str = "http://www.w3.org/2001/XMLSchema#boolean";
 const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
-const XSD_NON_NEGATIVE: &str = "http://www.w3.org/2001/XMLSchema#nonNegativeInteger";
 const TEXT: &str = "text/plain";
 const TURTLE: &str = "text/turtle";
 
@@ -579,21 +578,12 @@ impl Answer {
                 Triple::new(target.clone(), p(RDF_TYPE), oa("SpecificResource")),
                 Triple::new(target.clone(), oa("hasSource"), source),
                 Triple::new(target.clone(), oa("hasSelector"), quote.clone()),
-                Triple::new(target.clone(), oa("hasSelector"), position.clone()),
                 Triple::new(quote.clone(), p(RDF_TYPE), oa("TextQuoteSelector")),
                 Triple::new(quote, oa("exact"), Literal::new_simple_literal(&c.quote)),
-                Triple::new(position.clone(), p(RDF_TYPE), oa("TextPositionSelector")),
-                Triple::new(
-                    position.clone(),
-                    oa("start"),
-                    typed(c.start.to_string(), XSD_NON_NEGATIVE),
-                ),
-                Triple::new(
-                    position,
-                    oa("end"),
-                    typed(c.end.to_string(), XSD_NON_NEGATIVE),
-                ),
             ]);
+            triples.extend(crate::passage::position_triples(
+                target, position, c.start, c.end,
+            ));
         }
         if self.abstained.is_some() {
             triples.push(Triple::new(
