@@ -431,7 +431,6 @@ fn bad_source_terms_are_refused_naming_file_and_term() {
     for (terms, term) in [
         ("d:license <urn:license:one>, <urn:license:two>", "license"),
         ("d:license \"not an IRI\"", "license"),
-        ("d:rights <urn:credit>", "rights"),
         ("d:rights 42", "rights"),
     ] {
         scratch.declare("docs", &format!("{BASE}; {terms}."));
@@ -448,6 +447,53 @@ fn bad_source_terms_are_refused_naming_file_and_term() {
             other => panic!("expected refusal, got {other:?}"),
         }
     }
+}
+
+/// Dublin Core recommends an IRI here, so one is carried as it stands beside a credit line.
+#[test]
+fn a_rights_statement_may_be_an_iri() {
+    let scratch = home();
+    scratch.declare(
+        "docs",
+        &format!("{BASE}; d:rights <https://example.org/rights>, \"Credit\" ."),
+    );
+    let triples = graph(
+        &kernel(&scratch),
+        &alias_passage(),
+        &reader(&scratch, "docs"),
+        "text/turtle",
+    );
+    let mut rights: Vec<String> = triples
+        .iter()
+        .filter(|t| t.predicate.as_str() == RIGHTS)
+        .map(|t| t.object.to_string())
+        .collect();
+    rights.sort_unstable();
+    assert_eq!(rights, ["\"Credit\"", "<https://example.org/rights>"]);
+}
+
+/// Terms a passage's graph refuses leave everything that does not use them as it was: the
+/// declaration's own answer and the document's structure, as an older release read them.
+#[test]
+fn terms_a_graph_refuses_do_not_stop_what_does_not_use_them() {
+    let scratch = home();
+    scratch.declare(
+        "docs",
+        &format!("{BASE}; d:rights 42; d:license \"ours\", \"theirs\" ."),
+    );
+    let kernel = kernel(&scratch);
+    let cap = reader(&scratch, "docs");
+    assert_eq!(
+        text(&issue(&kernel, get(&alias_passage()), &cap).unwrap()),
+        "# Alpha"
+    );
+    let structure = format!(
+        "urn:knowledge:structure:document:{}",
+        ikigai_knowledge::document_iri("docs", "a.md")
+    );
+    // This document has no lift, so its structure is refused, for that reason and no other.
+    let why = format!("{:?}", issue(&kernel, get(&structure), &cap).unwrap_err());
+    assert!(!why.contains(RIGHTS) && !why.contains(LICENSE), "{why}");
 }
 
 #[test]

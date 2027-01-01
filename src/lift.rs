@@ -255,7 +255,6 @@ pub(crate) async fn read_config(inv: &Invocation<'_>, name: &str) -> Result<Sour
     let base = source_iri(name);
     let what = format!("source `{name}`");
     let triples = read_turtle(inv, &file, &base, &what, &path).await?;
-    crate::passage::source_terms(&triples, &base, &path)?;
     let stated = |term: &str| -> Vec<&Term> {
         triples
             .iter()

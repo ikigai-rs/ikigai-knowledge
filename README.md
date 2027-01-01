@@ -243,12 +243,13 @@ source urn:knowledge:document:source:docs:id:guide/intro.md
 source urn:knowledge:chunk:document:urn:knowledge:document:source:docs:id:guide/intro.md:chunking:prose
 ```
 
-A declaration may state `dcterms:license` once as an IRI and `dcterms:rights` any number
-of times as plain or language-tagged credit lines. Both are optional and apply to the source's
+A declaration may state `dcterms:license` once, as an IRI, and `dcterms:rights` any number
+of times, each a credit line in plain or language-tagged text or the IRI of a rights statement. Both are optional and apply to the source's
 documents. These statements state terms and enforce nothing: a client that quotes a passage
 must decide how to honor them. A graph face never guesses a license or credit line. A license
-stated more than once or as a literal, or a credit line that is not a plain or language-tagged
-literal, is refused naming the file and the term when the terms are read.
+stated more than once or as text, or a `dcterms:rights` that is a number or another typed value,
+is refused naming the file and the term when a passage's graph is asked for. Lifting and ingest
+do not read these terms, so they never refuse a declaration over them.
 
 For example, if `guide/intro.md` begins `Hello`, asking for the passage `0-5` with
 `as=text/turtle` answers a graph equivalent to this (IRIs abbreviated here for readability):

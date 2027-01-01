@@ -70,6 +70,8 @@ pub const MAX_CHARACTERS: &str = "https://ikigai-rs.dev/ns/knowledge#maxCharacte
 pub const MAX_PASSAGE: usize = 100_000;
 
 const TEXT: &str = "text/plain";
+const TURTLE: &str = "text/turtle";
+const NTRIPLES: &str = "application/n-triples";
 
 const LICENSE: &str = "http://purl.org/dc/terms/license";
 const RIGHTS: &str = "http://purl.org/dc/terms/rights";
@@ -100,7 +102,10 @@ pub(crate) fn position_triples(
     ]
 }
 
-/// Terms are checked only when a consumer needs them, like the lift configuration.
+/// The license and credit lines a source states about its documents, each once per statement.
+/// Checked only where they are used, so a declaration that reads, lifts and ingests today still
+/// does whatever it states here. Dublin Core recommends an IRI for a rights statement and allows
+/// text, so a credit line may be either.
 pub(crate) fn source_terms(
     triples: &[Triple],
     base: &str,
@@ -121,12 +126,21 @@ pub(crate) fn source_terms(
                     )));
                 }
             }
-            RIGHTS if !matches!(&triple.object, Term::Literal(l) if l.language().is_some() || l.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#string") => {
-                return Err(Error::Endpoint(format!(
-                    "{path}: <{RIGHTS}> must be a plain or language-tagged literal credit line"
-                )))
+            RIGHTS => {
+                let stated = match &triple.object {
+                    Term::NamedNode(_) => true,
+                    Term::Literal(l) => {
+                        l.language().is_some() || l.datatype().as_str() == XSD_STRING
+                    }
+                    _ => false,
+                };
+                if !stated {
+                    return Err(Error::Endpoint(format!(
+                        "{path}: <{RIGHTS}> must be a credit line in plain or language-tagged \
+                         text, or the IRI of a rights statement"
+                    )));
+                }
             }
-            RIGHTS => {}
             _ => continue,
         }
         terms.push((triple.predicate.clone(), triple.object.clone()));
@@ -497,16 +511,30 @@ pub(crate) fn bound(inv: &Invocation<'_>, name: &str) -> Result<usize> {
         })
 }
 
+/// The face `as=` asks for: the passage's text by default. An `as` that cannot be read is an
+/// error, never the default.
+fn passage_face(inv: &Invocation<'_>) -> Result<&'static str> {
+    let Some(asked) = inv.optional_str("as")? else {
+        return Ok(TEXT);
+    };
+    match ikigai_core::media_type_essence(asked.trim()).as_str() {
+        "" | TEXT => Ok(TEXT),
+        TURTLE => Ok(TURTLE),
+        NTRIPLES => Ok(NTRIPLES),
+        other => Err(Error::InvalidArgument {
+            name: "as".to_string(),
+            detail: format!(
+                "`{other}` is not a passage face: ask for text/plain, text/turtle or \
+                 application/n-triples"
+            ),
+        }),
+    }
+}
+
 #[async_trait]
 impl Endpoint for PassageEndpoint {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
-        let media = match inv.inline_str("as").ok().map(|s| ikigai_core::media_type_essence(s.trim())) {
-            None => TEXT,
-            Some(s) if s.is_empty() || s == TEXT => TEXT,
-            Some(s) if s == "text/turtle" => "text/turtle",
-            Some(s) if s == "application/n-triples" => "application/n-triples",
-            Some(s) => return Err(Error::InvalidArgument { name: "as".to_string(), detail: format!("`{s}` is not a passage face: ask for text/plain, text/turtle or application/n-triples") }),
-        };
+        let media = passage_face(inv)?;
         let document = document_arg(inv)?;
         let start = bound(inv, "start")?;
         let end = bound(inv, "end")?;
@@ -633,9 +661,14 @@ impl Endpoint for PassageEndpoint {
                     .class(XSD_STRING)
                     .binding(),
             )
-            .input(ArgSpec::new("as").summary("the face: text/plain (default), text/turtle or application/n-triples").class(XSD_STRING).optional())
+            .input(
+                ArgSpec::new("as")
+                    .summary("the face: text/plain (default), text/turtle or application/n-triples")
+                    .class(XSD_STRING)
+                    .optional(),
+            )
             .output(TEXT)
-            .output("text/turtle")
-            .output("application/n-triples")
+            .output(TURTLE)
+            .output(NTRIPLES)
     }
 }
