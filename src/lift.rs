@@ -38,8 +38,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use ikigai_core::{
-    ArgRef, ArgSpec, Description, Endpoint, Error, Invocation, ReprType, Representation, Request,
-    Result, Verb,
+    ArgRef, ArgSpec, Denial, Description, Endpoint, Error, Invocation, ReprType, Representation,
+    Request, Result, Verb,
 };
 use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
 use oxttl::{NQuadsParser, NTriplesParser, TriGParser, TurtleParser};
@@ -1216,6 +1216,86 @@ async fn send(inv: &Invocation<'_>, graph: &str, update: &str) -> Result<()> {
     }
 }
 
+/// A removal may have no document to lift. Check the same Source actions under the
+/// caller's capability before reading the mapping or changing either graph.
+async fn check_removal(inv: &Invocation<'_>, source: &str, config: &SourceConfig) -> Result<()> {
+    if config.mapping.is_none() && config.lift.is_none() {
+        return Ok(());
+    }
+    const ACTIONS: &str = "urn:kernel:actions";
+    let request = Request::new(Verb::Source, iri(ACTIONS)?)
+        .with_arg("verb", ArgRef::Inline(b"source".to_vec()))
+        .with_arg("as", ArgRef::Inline(TURTLE.as_bytes().to_vec()));
+    let actions = parse_rdf(&inv.issue(request).await?.bytes, TURTLE, ACTIONS, ACTIONS)?;
+    // An exact offer with all inputs available suffices. Denied actions are absent,
+    // templates are listed by pattern, and an offered lift can still restrict src.
+    // In those cases validate the concrete call for the missing scopes. Only the
+    // presence of src matters for authorization. No document is dereferenced.
+    for (target, args) in [
+        (&config.mapping, ""),
+        (&config.lift, "src=urn:knowledge:document"),
+    ] {
+        let Some(target) = target else { continue };
+        let offered = actions.iter().any(|t| {
+            t.predicate.as_str() == "https://ikigai-rs.dev/ns#endpoint"
+                && matches!(&t.object, Term::NamedNode(node) if node.as_str() == target)
+                && !actions.iter().any(|input| {
+                    input.subject == t.subject
+                        && input.predicate.as_str() == "https://ikigai-rs.dev/ns#unavailableInput"
+                })
+        });
+        if !offered {
+            check_source(inv, source, target, args).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Validate the concrete action without issuing it. The kernel reports missing grants
+/// without a SHACL constraint component. Ignore argument shape checks on this dry run.
+async fn check_source(inv: &Invocation<'_>, source: &str, target: &str, args: &str) -> Result<()> {
+    const VALIDATE: &str = "urn:kernel:validate";
+    let request = Request::new(Verb::Source, iri(VALIDATE)?)
+        .with_arg("endpoint", ArgRef::Inline(target.as_bytes().to_vec()))
+        .with_arg("verb", ArgRef::Inline(b"source".to_vec()))
+        .with_arg("args", ArgRef::Inline(args.as_bytes().to_vec()));
+    let report = parse_rdf(&inv.issue(request).await?.bytes, TURTLE, VALIDATE, VALIDATE)?;
+    let shape_errors: std::collections::HashSet<_> = report
+        .iter()
+        .filter(|t| t.predicate.as_str() == "http://www.w3.org/ns/shacl#sourceConstraintComponent")
+        .map(|t| &t.subject)
+        .collect();
+    let mut lacking = Vec::new();
+    for t in &report {
+        if t.predicate.as_str() != "http://www.w3.org/ns/shacl#resultMessage"
+            || shape_errors.contains(&t.subject)
+        {
+            continue;
+        }
+        if let Term::Literal(message) = &t.object {
+            if let Some(scope) = message
+                .value()
+                .strip_prefix("the capability does not grant `")
+                .and_then(|rest| rest.split_once('`').map(|(scope, _)| scope))
+            {
+                lacking.push(scope.to_string());
+            } else {
+                return Err(Error::Denied(message.value().to_string().into()));
+            }
+        }
+    }
+    if !lacking.is_empty() {
+        return Err(Error::Denied(Denial::lacking(
+            format!(
+                "removing documents from the source `{source}` takes `{}`",
+                lacking.join("`, `")
+            ),
+            lacking,
+        )));
+    }
+    Ok(())
+}
+
 /// The endpoint at [`INGEST_TEMPLATE`].
 #[derive(Default)]
 pub(crate) struct IngestEndpoint {
@@ -1311,7 +1391,37 @@ impl Endpoint for IngestEndpoint {
                  `<> <{DOCUMENT_BASE}> <iri>` to be ingested"
             )));
         };
-        // The mapping before any document: a caller who may not read it is refused first.
+        let ids = documents(inv, source, &base, &config.include).await?;
+        let (recorded, recorded_modes, recorded_fingerprints) =
+            read_record(inv, &record, self.limits).await?;
+        // Every listed, usable name will be current or kept, even if its lift fails.
+        // Use the same set of removals for authorization and for the updates below.
+        let mut gone: BTreeMap<_, _> = recorded.iter().collect();
+        let mut aliases = Vec::with_capacity(ids.len());
+        let mut left_out = 0;
+        for id in &ids {
+            let alias = document_iri(source, id);
+            // A name past the record's bound refuses the ingest, before anything is written.
+            if alias.len() > RECORD_NAME_BYTES {
+                return Err(Error::Endpoint(format!(
+                    "the document `{id}` of the source `{source}` is named by {} bytes, more \
+                     than the {RECORD_NAME_BYTES} the record holds of one name: nothing was \
+                     written; shorten its path or leave it out with knowledge:include",
+                    alias.len()
+                )));
+            }
+            // A name no sub-request can carry is left out, read by nothing, and counted.
+            if carried(&alias).is_err() {
+                left_out += 1;
+                continue;
+            }
+            gone.remove(&alias);
+            aliases.push(alias);
+        }
+        if !gone.is_empty() {
+            check_removal(inv, source, &config).await?;
+        }
+        // Read the mapping for the fingerprint before reading any document text.
         let mapping_text = match &config.mapping {
             Some(mapping) => Some(read_mapping(inv, source, mapping).await?),
             None => None,
@@ -1337,31 +1447,12 @@ impl Endpoint for IngestEndpoint {
             ),
         )
         .to_string();
-        let ids = documents(inv, source, &base, &config.include).await?;
-        let (recorded, recorded_modes, recorded_fingerprints) =
-            read_record(inv, &record, self.limits).await?;
         // What each document states now, lifted under the caller's capability.
         let mut now: BTreeMap<String, Current> = BTreeMap::new();
-        let mut left_out = 0;
         let mut unliftable = 0;
         let mut kept: BTreeMap<String, Recorded> = BTreeMap::new();
         let mut too_long = 0;
-        for id in &ids {
-            let alias = document_iri(source, id);
-            // A name past the record's bound refuses the ingest, before anything is written.
-            if alias.len() > RECORD_NAME_BYTES {
-                return Err(Error::Endpoint(format!(
-                    "the document `{id}` of the source `{source}` is named by {} bytes, more \
-                     than the {RECORD_NAME_BYTES} the record holds of one name: nothing was \
-                     written; shorten its path or leave it out with knowledge:include",
-                    alias.len()
-                )));
-            }
-            // A name no sub-request can carry is left out, read by nothing, and counted.
-            if carried(&alias).is_err() {
-                left_out += 1;
-                continue;
-            }
+        for alias in aliases {
             let bytes = inv.source(&iri(&alias)?).await?.bytes;
             let revision = format!(
                 "{}{}",
@@ -1426,7 +1517,7 @@ impl Endpoint for IngestEndpoint {
                 },
             );
         }
-        let (mut added, mut replaced, mut removed, mut unchanged) = (0, 0, 0, 0);
+        let (mut added, mut replaced, mut unchanged) = (0, 0, 0);
         let mut deleted: BTreeSet<String> = BTreeSet::new();
         let mut inserted: BTreeSet<String> = BTreeSet::new();
         // The record's three steps: name the pending documents' statements, old and new;
@@ -1485,11 +1576,8 @@ impl Endpoint for IngestEndpoint {
             pend_delete.extend(before.lines.difference(&pending).cloned());
             pend_insert.extend(pending);
         }
-        for (alias, before) in &recorded {
-            if now.contains_key(alias) || kept.contains_key(alias) {
-                continue;
-            }
-            removed += 1;
+        let removed = gone.len();
+        for (alias, before) in gone {
             for s in &before.statements {
                 if !stated.contains(s) {
                     deleted.insert(s.clone());

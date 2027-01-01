@@ -88,11 +88,12 @@ impl Endpoint for StubLift {
 }
 
 /// The stub mapping: the query's text.
-struct StubMapping(Arc<std::sync::Mutex<String>>, bool);
+struct StubMapping(Arc<std::sync::Mutex<String>>, bool, Arc<AtomicUsize>);
 
 #[async_trait]
 impl Endpoint for StubMapping {
     async fn invoke(&self, _inv: &Invocation<'_>) -> ikigai_core::Result<Representation> {
+        self.2.fetch_add(1, Ordering::SeqCst);
         let repr = Representation::new(
             ReprType::new("application/sparql-query"),
             self.0.lock().unwrap().clone().into_bytes(),
@@ -163,6 +164,7 @@ struct Host {
     lifts: Arc<AtomicUsize>,
     /// The text `urn:test:mapping` answers.
     mapping: Arc<std::sync::Mutex<String>>,
+    mapping_reads: Arc<AtomicUsize>,
     /// How many store updates were sent, and the one (1-based, 0 never) that fails.
     calls: Arc<AtomicUsize>,
     fail_at: Arc<AtomicUsize>,
@@ -191,6 +193,7 @@ fn host_sparql(tag: &str, mapping: &str, cacheable: bool, sparql: EndpointSpace)
     write(&scratch, "notes/sub/c.txt", "Gamma.\n");
     write(&scratch, "notes/skip.md", "Not included.\n");
     let lifts = Arc::new(AtomicUsize::new(0));
+    let mapping_reads = Arc::new(AtomicUsize::new(0));
     let mapping_text = Arc::new(std::sync::Mutex::new(mapping.to_string()));
     let stubs = EndpointSpace::new()
         .bind(
@@ -199,7 +202,7 @@ fn host_sparql(tag: &str, mapping: &str, cacheable: bool, sparql: EndpointSpace)
         )
         .bind(
             UriTemplate::parse("urn:test:mapping").unwrap(),
-            StubMapping(mapping_text.clone(), cacheable),
+            StubMapping(mapping_text.clone(), cacheable, mapping_reads.clone()),
         )
         .bind(
             UriTemplate::parse("urn:test:lift2").unwrap(),
@@ -207,7 +210,7 @@ fn host_sparql(tag: &str, mapping: &str, cacheable: bool, sparql: EndpointSpace)
         )
         .bind(
             UriTemplate::parse("urn:test:mapping2").unwrap(),
-            StubMapping(mapping_text.clone(), cacheable),
+            StubMapping(mapping_text.clone(), cacheable, mapping_reads.clone()),
         );
     let store = ikigai_store::DurableStore::in_memory().expect("a store");
     let calls = Arc::new(AtomicUsize::new(0));
@@ -229,6 +232,7 @@ fn host_sparql(tag: &str, mapping: &str, cacheable: bool, sparql: EndpointSpace)
         kernel,
         lifts,
         mapping: mapping_text,
+        mapping_reads,
         calls,
         fail_at,
     }
@@ -836,7 +840,11 @@ fn a_document_name_with_a_comma_is_left_out_and_reads_no_second_resource() {
         )
         .bind(
             UriTemplate::parse("urn:test:mapping").unwrap(),
-            StubMapping(Arc::new(std::sync::Mutex::new(MAPPING.to_string())), true),
+            StubMapping(
+                Arc::new(std::sync::Mutex::new(MAPPING.to_string())),
+                true,
+                Arc::default(),
+            ),
         )
         .bind(UriTemplate::parse("urn:test:base").unwrap(), CommaBase)
         .bind(
@@ -1458,7 +1466,7 @@ CONSTRUCT { ?b <urn:test:other> ?line . } WHERE { ?b <urn:test:line> ?line . }";
 
 /// Run D, item 2: a caller without the lift's grant is denied by the first ingest and by an
 /// ingest that lifts; a no-change ingest lifts nothing, so it does not ask the lift at all
-/// (held for the owner: it does not need the lift's grant).
+/// and does not need the lift's grant.
 #[test]
 fn a_no_change_ingest_does_not_call_the_lift() {
     let h = host_uncached("ingest-grant-always");
@@ -1470,6 +1478,7 @@ fn a_no_change_ingest_does_not_call_the_lift() {
     );
     ingest(&h, &full).unwrap();
     let before = h.lifts.load(Ordering::SeqCst);
+    assert_eq!(before, 3, "the initial ingest lifted each document");
     ingest(&h, &without).expect("a no-change ingest asks nothing of the lift");
     assert_eq!(h.lifts.load(Ordering::SeqCst), before, "no lift call");
     write(&h.scratch, "notes/b.txt", "Beta changed.\n");
@@ -1725,18 +1734,32 @@ fn the_ingest_self_description_names_its_listing_refusals_and_what_it_counts() {
     );
 }
 
-/// Run E, item 1: what is true today, measured with a caller that lacks the lift's grant. Held
-/// for the owner: a removal-only ingest runs, because nothing is lifted.
 #[test]
-fn removals_run_for_a_caller_without_the_lifts_grant_because_nothing_is_lifted() {
+fn removals_require_the_declared_lift_and_mapping_without_lifting() {
     let h = host_uncached("ingest-grant-removals");
-    let without = caller(&h, &[LIFT_SCOPE]);
-    ingest(&h, &caller(&h, &[])).unwrap();
+    let full = caller(&h, &[]);
+    ingest(&h, &full).unwrap();
+    let lifts = h.lifts.load(Ordering::SeqCst);
+    let updates = h.calls.load(Ordering::SeqCst);
+    let reads = h.mapping_reads.load(Ordering::SeqCst);
     std::fs::remove_file(h.scratch.knowledge().join("notes/sub/c.txt")).unwrap();
     h.kernel
         .cut(format!("{}notes/sub/c.txt", ikigai_knowledge::FILE_PREFIX).as_str());
     h.kernel.cut("urn:knowledge:file:path:notes");
-    let answer = ingest(&h, &without).expect("one removed: nothing to lift");
+    for missing in [LIFT_SCOPE, MAPPING_SCOPE] {
+        let err = ingest(&h, &caller(&h, &[missing])).unwrap_err();
+        let Error::Denied(why) = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(
+            why.message(),
+            format!("removing documents from the source `notes` takes `{missing}`")
+        );
+        assert_eq!(why.scopes(), &[missing]);
+        assert_eq!(h.calls.load(Ordering::SeqCst), updates);
+        assert_eq!(h.mapping_reads.load(Ordering::SeqCst), reads);
+    }
+    let answer = ingest(&h, &full).expect("one removed: nothing to lift");
     assert!(
         answer.contains("removed 1, unchanged 2") && answer.contains("deleted 3"),
         "{answer}"
@@ -1747,12 +1770,40 @@ fn removals_run_for_a_caller_without_the_lifts_grant_because_nothing_is_lifted()
             .cut(format!("{}{gone}", ikigai_knowledge::FILE_PREFIX).as_str());
     }
     h.kernel.cut("urn:knowledge:file:path:notes");
-    let answer = ingest(&h, &without).expect("every document removed");
+    assert!(matches!(
+        ingest(&h, &caller(&h, &[LIFT_SCOPE])),
+        Err(Error::Denied(_))
+    ));
+    let answer = ingest(&h, &full).expect("every document removed");
+    assert_eq!(h.lifts.load(Ordering::SeqCst), lifts);
     assert!(
         answer.contains("removed 2") && answer.contains("deleted 10"),
         "{answer}"
     );
     assert!(stored(&h, &source_graph("notes")).is_empty());
+}
+
+/// The mapping in the README is a file. Its action is listed by template, so
+/// the concrete name must still work for a caller with the file grant.
+#[test]
+fn removals_accept_a_mapping_served_by_a_template() {
+    let h = host_uncached("ingest-removal-file-mapping");
+    write(&h.scratch, "mapping/notes.rq", MAPPING);
+    h.scratch.declare(
+        "notes",
+        &DECLARATION.replace(
+            "urn:test:mapping",
+            "urn:knowledge:file:path:mapping/notes.rq",
+        ),
+    );
+    let cap = caller(&h, &[MAPPING_SCOPE]);
+    ingest(&h, &cap).unwrap();
+    std::fs::remove_file(h.scratch.knowledge().join("notes/b.txt")).unwrap();
+    h.kernel.cut("urn:knowledge:file:path:notes/b.txt");
+    h.kernel.cut("urn:knowledge:file:path:notes");
+    let answer = ingest(&h, &cap).unwrap();
+    assert!(answer.contains("removed 1, unchanged 2"), "{answer}");
+    assert_eq!(h.lifts.load(Ordering::SeqCst), 3);
 }
 
 // ------------------------------------------------------------- review 10, Run 3
