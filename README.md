@@ -307,8 +307,10 @@ sink   urn:knowledge:graph:source:notes
   that is already RDF is its own structure, and any other is `NotFound`, saying the source
   declares no lift and naming the type the document is served as. `application/n-triples`.
 - **Lift.** `urn:knowledge:lift:document:{d}` is the structure with the mapping applied: the
-  mapping's text run by `urn:sparql:construct` (ikigai-sparql, which the host binds) over
-  `urn:knowledge:structure:document:{d}`. With no mapping, it is the structure.
+  host binds ikigai-sparql 0.7.4 or later at `urn:sparql:construct`. The mapping runs with
+  `dataset=listed` over only `urn:knowledge:structure:document:{d}`. Older engines silently
+  ignore that argument and include their bundled vocabulary. With no mapping, the lift is
+  the structure.
   `text/turtle` by default, `as=application/n-triples`.
 - **Every sub-request is the caller's.** The mapping is read, then the lift issued, both under
   the CALLER's capability, so a caller without the mapping's scope, or the lift's, is refused
@@ -355,7 +357,7 @@ sink   urn:knowledge:graph:source:notes
   is not lifted: its recorded statements stand, so a no-change ingest lifts no document and
   never calls the lift, so nothing checks the lift's grant. The skip does NOT notice a lift
   whose answers change under the same IRI (measured: 0 lift calls, and the old statements
-  stay), nor a new version of this crate or of the bundled vocabulary. To make every document
+  stay), nor a new version of this crate or of the SPARQL engine. To make every document
   lift again, change the declared lift or the declared mapping, or the mapping's text (each
   gave the right graph in `tests/lift.rs`, the second lift answering differently from the
   first). Do NOT remove the source's record graph: every document then reads as added and

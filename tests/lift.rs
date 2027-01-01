@@ -324,6 +324,36 @@ fn described(lines: &[String], words: &str) -> bool {
 // ------------------------------------------------------------------------------ the lift
 
 #[test]
+fn an_identity_mapping_returns_only_the_listed_structure() {
+    let h = host_with("lift-listed", "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }");
+    let cap = caller(&h, &[]);
+    // The caller can also read this graph, but the mapping did not list it.
+    let graph = source_graph("notes");
+    let update = format!(
+        r#"INSERT DATA {{ GRAPH <{graph}> {{ <urn:test:other> <urn:test:line> "Outside" }} }}"#
+    );
+    issue(
+        &h.kernel,
+        request(
+            Verb::Sink,
+            "urn:iki:store:graph-update",
+            &[("graph", &graph), ("content", &update)],
+        ),
+        &cap,
+    )
+    .unwrap();
+    assert_eq!(stored(&h, &graph).len(), 1);
+
+    let document = document_iri("notes", "a.txt");
+    let structure = format!("{}{document}", ikigai_knowledge::STRUCTURE_PREFIX);
+    let expected = text(&issue(&h.kernel, request(Verb::Source, &structure, &[]), &cap).unwrap());
+    let mapped = lift(&h, "a.txt", &cap).unwrap();
+    assert!(expected.contains("Alpha one."));
+    assert_eq!(mapped.lines().count(), expected.lines().count());
+    assert_eq!(mapped, expected);
+}
+
+#[test]
 fn a_document_is_lifted_by_the_declared_lift_and_mapped() {
     let h = host("lift-mapped");
     let lifted = lift(&h, "a.txt", &caller(&h, &[])).unwrap();

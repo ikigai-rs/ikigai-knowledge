@@ -36,6 +36,9 @@
 
 ### Patch
 
+- Document mappings now query only the listed structure (`dataset=listed`), so the SPARQL
+  engine's bundled vocabulary no longer contributes statements to a lift (ledger #5678).
+
 - Builds for wasm32 again on a fresh resolve.
 - RDF this crate parses is bounded in triple-term depth before the parse (ledger #4804): a
   person's correction (`content=`), a verdict read back from the host's verdict store, an
@@ -50,6 +53,10 @@
   parser's first error, as that scan requires.
 
 #### Upgrading
+
+Bind ikigai-sparql 0.7.4 or later. Older engines silently ignore `dataset=listed`. To refresh
+previously ingested mappings, change the mapping text (for example, add a SPARQL comment)
+and ingest again. An unchanged mapping and document reuse the recorded statements.
 
 Trail answers are computed, so nothing persisted changes for them. A consumer that stored the
 old trail subject or annotation IRIs sees new ones; read the subject from the keyed name
