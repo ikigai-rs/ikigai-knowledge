@@ -48,9 +48,9 @@ home that says what a corpus ingests, how it is lifted and how much authority it
    dcterms:source <urn:iki:ledger:item> .
 ```
 
-`<>` names the source itself (`urn:knowledge:source:name:ledger` for `ledger.ttl`). The terms a
-declaration uses are not settled yet; the endpoint serves whatever the file states, as long as it
-is valid Turtle with no blank nodes.
+`<>` names the source itself (`urn:knowledge:source:name:ledger` for `ledger.ttl`). The endpoint
+serves what the file states, as long as it is valid Turtle with no blank nodes. Consumers validate
+the terms they use, including the source terms described below.
 
 ```text
 source urn:knowledge:source:name:ledger
@@ -205,9 +205,10 @@ source urn:knowledge:passage:document:urn:knowledge:file:path:docs/README.md:ran
   binds, or a source's document, `urn:knowledge:document:source:{s}:id:{id}` (below). A path
   that leaves the mount is `InvalidArgument` naming `d`. Repository trees through
   `urn:repo:*`, ikigai-markdown's lift and browse's archived explanations are not built yet.
-- **Faces.** All three are `text/plain`: the rule as one sentence, the chunk list as passage
-  names one per line in document order (empty for a document with no text), and a passage as
-  its text exactly.
+- **Faces.** The rule and chunk list are `text/plain`: the rule as one sentence and the list
+  as passage names, one per line in document order (empty for a document with no text). A
+  passage defaults to `text/plain`, its text exactly. `as=text/turtle` and
+  `as=application/n-triples` answer the passage's cited range and source terms as a graph.
 - **Authority.** The rule and the chunk list take `urn:cap:knowledge:read:chunking:name:{n}`;
   all three read the files through the kernel, so the caller also needs read authority over
   them (with `ikigai-fs`, a `urn:cap:fs:read:` grant).
@@ -232,12 +233,45 @@ A source that holds documents says where they live, once, in its declaration:
 @prefix dcterms: <http://purl.org/dc/terms/> .
 @prefix knowledge: <https://ikigai-rs.dev/ns/knowledge#> .
 <> dcterms:title "Our docs" ;
-   knowledge:documentBase <urn:knowledge:file:path:docs/> .
+   knowledge:documentBase <urn:knowledge:file:path:docs/> ;
+   dcterms:license <https://example.org/license> ;
+   dcterms:rights "Credit the documentation authors"@en, "Crédit aux auteurs"@fr .
 ```
 
 ```text
 source urn:knowledge:document:source:docs:id:guide/intro.md
 source urn:knowledge:chunk:document:urn:knowledge:document:source:docs:id:guide/intro.md:chunking:prose
+```
+
+A declaration may state `dcterms:license` once as an IRI and `dcterms:rights` any number
+of times as plain or language-tagged credit lines. Both are optional and apply to the source's
+documents. These statements state terms and enforce nothing: a client that quotes a passage
+must decide how to honor them. A graph face never guesses a license or credit line. A license
+stated more than once or as a literal, or a credit line that is not a plain or language-tagged
+literal, is refused naming the file and the term when the terms are read.
+
+For example, if `guide/intro.md` begins `Hello`, asking for the passage `0-5` with
+`as=text/turtle` answers a graph equivalent to this (IRIs abbreviated here for readability):
+
+```turtle
+@prefix oa: <http://www.w3.org/ns/oa#> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix ex: <urn:knowledge:passage:document:urn:knowledge:document:source:docs:id:guide/intro.md:range:0-5> .
+
+ex: a oa:SpecificResource ;
+    oa:hasSource <urn:knowledge:document:source:docs:id:guide/intro.md> ;
+    oa:hasSelector <urn:knowledge:passage:document:urn:knowledge:document:source:docs:id:guide/intro.md:range:0-5#quote>,
+                   <urn:knowledge:passage:document:urn:knowledge:document:source:docs:id:guide/intro.md:range:0-5#position> ;
+    dcterms:license <https://example.org/license> ;
+    dcterms:rights "Credit the documentation authors"@en, "Crédit aux auteurs"@fr .
+<urn:knowledge:passage:document:urn:knowledge:document:source:docs:id:guide/intro.md:range:0-5#quote>
+    a oa:TextQuoteSelector ; oa:exact "Hello" .
+<urn:knowledge:passage:document:urn:knowledge:document:source:docs:id:guide/intro.md:range:0-5#position>
+    a oa:TextPositionSelector ; oa:start "0"^^xsd:nonNegativeInteger ;
+    oa:end "5"^^xsd:nonNegativeInteger .
+<urn:knowledge:document:source:docs:id:guide/intro.md>
+    dcterms:source <urn:knowledge:source:name:docs> .
 ```
 
 - **Alias.** `urn:knowledge:document:source:{s}:id:{id}` answers what the base followed by
@@ -246,7 +280,9 @@ source urn:knowledge:chunk:document:urn:knowledge:document:source:docs:id:guide/
   `?` or `#`, so it names only something beneath the base.
 - **Passages.** The chunk list and the passage take an alias as their `{d}`, like a file. A
   passage of an aliased document is named under the alias, so a citation names the source it
-  rests on.
+  rests on. Its graph face carries the document's source and that source's stated terms, on
+  the passage IRI. The selector and quote are named IRIs; document and credit text are RDF
+  literals. A plain document has no source or terms in its graph.
 - **Authority.** The alias takes `urn:cap:knowledge:read:source:name:{s}`, refused with
   `Denied` before anything is read, and the declaration's file read; the target is read
   through the kernel under the caller's own capability, so the resource there judges it.
@@ -257,7 +293,11 @@ source urn:knowledge:chunk:document:urn:knowledge:document:source:docs:id:guide/
 - **Dependencies.** The alias is cached under the declaration's file and the target's
   thread. A changed file re-derives only the documents and passages over it
   (`tests/document.rs` edits one file and shows the other stays cached); a changed
-  declaration re-derives every document of that source.
+  declaration re-derives every document of that source, including its plain and graph passages.
+  The graph face reads the declaration under the caller's capability; an alias already reads
+  it, so the caller needs the same source and declaration-file grants. Refusal to read it is
+  reported, never silently treated as absent terms. A plain file's graph needs only its document
+  read and reads no declaration. The plain passage face makes no additional reads.
 - **Vocabulary.** `knowledge:documentBase` is defined in [`src/vocabulary.ttl`](src/vocabulary.ttl).
 
 ### Lifting a source's documents, and ingest
@@ -719,7 +759,7 @@ small pure function, a SPARQL composer or a call to a model.
 
 | Set | Name | Kind | How | Status |
 |---|---|---|---|---|
-| source declaration | `urn:knowledge:source:name:{s}` | **ATOM** (config) | a Turtle file in the config home: which resources to ingest (`knowledge:documentBase`, `knowledge:include`), their lift (`knowledge:lift`, `knowledge:mapping`), their mode (`knowledge:mode`), their authority rank, the corpus they belong to | **live** |
+| source declaration | `urn:knowledge:source:name:{s}` | **ATOM** (config) | a Turtle file in the config home: which resources to ingest (`knowledge:documentBase`, `knowledge:include`), their lift (`knowledge:lift`, `knowledge:mapping`), their mode (`knowledge:mode`), their license and credit lines (`dcterms:license`, `dcterms:rights`), their authority rank, the corpus they belong to | **live** |
 | corpus | `urn:knowledge:corpus:name:{c}` | list of names | the sources a corpus holds; a corpus is also a corridor (below). Today a Turtle file in the config home, `knowledge/corpus/{c}.ttl`, read by the graph list; not served at its own name yet | planned, ledger #3857 |
 | document | `urn:knowledge:document:source:{s}:id:{d}` | alias rule | onto the underlying resource: the source declaration's `knowledge:documentBase` followed by `{d}`, a pass-through in the target's media type; cached under the declaration's and the target's threads. Over files in the config home today (`urn:knowledge:file:path:…`); `urn:iki:ledger:item:N` and `urn:repo:{repo}:file:…` targets are ledger #3857 | **live** (files), planned, ledger #3857 |
 | lift | `urn:knowledge:lift:document:{d}` | transreption | the source's document as RDF: the lift its declaration names (`knowledge:lift`, issued with `src={d}` under the caller's capability, or the document itself when it is already RDF and none is declared) with its `knowledge:mapping` applied, a SPARQL CONSTRUCT run by `urn:sparql:construct`; at most 10,000 statements; cached under the document's and the mapping's threads. Which lift answers (ikigai-markdown's, ikigai-html, a PDF text transreptor, R2RML) is the host's binding and the declaration's choice | **live** (ledger #4800); the lifts themselves are ledger #3857, #3860, #3861 |
@@ -727,7 +767,7 @@ small pure function, a SPARQL composer or a call to a model.
 | source graph | `urn:knowledge:graph:source:{s}` | **ATOM** (the store's named graph) and a Sink | ingest: the source's documents' lifts in one named graph, each document's triples replaced when it changes and removed when it is gone, recorded in `urn:knowledge:record:source:{s}`; answers counts; never writes a file, and `knowledge:mode` is answered and enforced by whatever writes | **live** (ledger #4800) |
 | chunking rule | `urn:knowledge:chunking:name:{n}` | **ATOM** (config) | a Turtle file in the config home, `knowledge/chunking/{n}.ttl`: paragraphs packed into passages of at most `knowledge:maxCharacters` | **live** |
 | chunk list | `urn:knowledge:chunk:document:{d}:chunking:{n}` | list of names | a document's passages under a rule, in document order; cached under the document's and the rule's threads. Over files in the config home and source documents over them today; a lifted document's passages are the blocks its lift gives with character ranges (ledger #4800); repository trees are ledger #3857 | **live** (files), planned, ledger #3857 |
-| passage | `urn:knowledge:passage:document:{d}:range:{start}-{end}` | tiny pure function | a slice of the document's text, in characters, end exclusive. Over files in the config home today; a slice of the lift's text once lifts land | **live** (files), planned, ledger #3857 |
+| passage | `urn:knowledge:passage:document:{d}:range:{start}-{end}` | composition | a slice of the document's text, in characters, end exclusive; graph faces carry its cited range and stated source terms. Over files in the config home today; a slice of the lift's text once lifts land | **live** (files), planned, ledger #3857 |
 | revision | `urn:knowledge:revision:document:{d}` | tiny pure function, and a Sink | the BLAKE3 digest of the document's text, tagged `blake3-{hex}`; `Sink` archives the text, content-addressed, at `urn:knowledge:file:path:revision/{r}.txt`, never overwriting one. Over files in the config home today; a repository commit is ledger #3049 | **live** (files) |
 | passage as of a revision | `urn:knowledge:passage:revision:{r}:document:{d}:range:{start}-{end}` | tiny pure function | the text of revision `{r}`, from the document, its archive or the host's verdict store, checked against `{r}`; its Turtle face a Web Annotation target with quote and position selectors and `knowledge:currentPassage`; behind a persistent HTTP IRI that ikigai-name 302s to it (above) | **live** (files) |
 | prompt | `urn:knowledge:prompt:name:{n}` | resource | a text file in the config home, `knowledge/prompt/{n}.txt`, golden-threaded; the extraction prompt a draft is told. The decision trail's and the answer's prompts are still constants, ledger #3859 | **live** (extraction) |

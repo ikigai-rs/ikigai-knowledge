@@ -82,6 +82,13 @@ words, the tests pin those lines exactly, and this file says what has not been t
   not read (`Denied` naming the scope), and a rule without one whole `maxCharacters` (refused
   naming its file). `tests/passage.rs` pins the rule's sentence, the list and the passages
   exactly.
+- **A passage's graph faces** (`as=text/turtle` and `as=application/n-triples`): named Web
+  Annotation selectors carry its exact text and character range, with the document, its source
+  when aliased, and any declared license and credit lines. These are for programs and can also
+  be read in an editor. The RDF serializer escapes literal text. Invalid source terms are refused
+  with the declaration's file and the term; an unsupported face names all three choices.
+  `tests/passage.rs` checks the parsed graph, literal round trip and refusals. The default text
+  face and its dependencies stay unchanged.
 - **The document alias** (`urn:knowledge:document:source:{s}:id:{d}`): the target's own
   bytes in the target's own media type, unchanged, so it adds no text of its own beyond its
   refusals. Each names what was wrong: an id that is not a relative path (`InvalidArgument`
@@ -255,6 +262,7 @@ The tests run on every pull request in CI and gate merge.
 | Blank nodes, trail annotation identity and literal quotes | Pass | `tests/ledger.rs` and `tests/trail.rs`; `cargo test` | graph statements omit blank terms; Turtle annotation IRIs are stable for the same topic and claim, distinguish changed ones, and preserve quoted punctuation and character offsets | how a client presents RDF or reads it aloud |
 | The draft's and the verdict's lines and refusal kinds | Pass | `tests/draft.rs` (14 tests): the draft's first line, its provisional sentence, `inferred` before each statement and the removed count; the verdict's first line for holds, orphaned (changed and gone) and retracted, the judged passage line, the accepted statements, the note, the history count; the `Denied` sentences for a model, an undeclared principal, a capability naming nobody and root; the `Conflict` for an unknown digest and for a lost race; the refusal of a note with a control character; `cargo test`, rustc 1.100.0 and 1.88 | each line's words, the counts in a number and a word that agree, the refusal kind and argument | how a client shows the lines; whether a model's literal is clear when heard |
 | The lift's and ingest's faces and refusal kinds | Pass | `tests/lift.rs` (12 tests): ingest's exact three lines for a first and a second ingest, its counts after a changed and a removed document; the `NotFound` sentence for a document of a source that declares no lift; the `Denied` for a caller without the lift's, the mapping's, the source's or a store graph's scope, the last naming the scope; the cap's refusal saying it was refused, not cut; `cargo test`, rustc 1.100.1 | each line's words, the counts, the refusal kind and the words it must contain | how a client shows the lines; whether the sentences are clear when heard |
+| Passage graph literals and refusals | Pass | `cargo test --test passage`, rustc 1.100.1: `credit_line_round_trips_special_characters`, `bad_source_terms_are_refused_naming_file_and_term`, and `passage_description_lists_its_faces_and_unknown_face_is_refused` | literal text survives RDF serialization, and refusals name the file, term or available faces | how a client presents the graph or reads the sentences aloud |
 | The depth refusal's sentence and kind | Pass | `tests/draft.rs` `a_deep_correction_is_refused_on_a_small_stack`, `a_deep_stored_verdict_is_refused_on_a_small_stack`, `a_deep_ontology_is_refused_on_a_small_stack`, `a_deep_model_reply_is_refused_on_a_small_stack`, `a_deep_shacl_report_is_refused_on_a_small_stack`; `tests/ledger.rs` `a_deep_construct_answer_is_refused_on_a_small_stack`; each in a child process on a 2 MiB thread; `cargo test` | the refusal kind, the argument a correction's refusal names, the correction's whole sentence, and the words "nests its RDF triple terms more than 64 deep" in the other five | the other five sentences' heads (`{what}`), which no test pins whole; whether the sentence is clear when heard |
 | Self-description is well formed | Pass | `tests/conformance.rs`, ikigai-conformance 0.14.0 (ARGSPECS, VALIDATE, OUTPUTS among its checks) | a title, a summary, every argument described and typed | whether the summary is clear when heard |
 | Automated WCAG checker (for example axe) | Blocked | this crate emits no HTML, so there is no page here to run one on | | |
@@ -371,6 +379,7 @@ and before any conformance claim.
 | 2026-12-07 | The engine's refusal of a mapped answer is an `Endpoint` refusal in this crate's words; a glob past 1024 bytes is refused; ingest's self-description lists what it leaves out as left out (ledger #4800) | `tests/lift.rs`: `an_engine_refusal_of_a_mapped_answer_refuses_the_ingest_with_a_kind_true_for_its_caller`, `a_glob_past_the_bound_matches_nothing_and_refuses_a_declaration`, the self-description test |
 | 2026-12-07 | A glob past 1024 bytes is quoted by its first 64 characters in the refusal; ingest's self-description names the engine's refusal; a mapping that does not parse refuses with the engine's syntax sentence (ledger #4800, review 12) | `tests/lift.rs`: `a_glob_past_the_bound_is_quoted_cut_in_the_refusal`, `a_mapping_that_does_not_parse_refuses_the_ingest_with_the_engines_syntax_sentence`, the self-description test |
 | 2026-12-11 | The depth refusal for RDF nesting triple terms more than 64 deep (ledger #4804) | `tests/draft.rs` and `tests/ledger.rs`: the six `a_deep_…_is_refused_on_a_small_stack` tests |
+| 2027-01-01 | Passage graph faces and source-term refusals (ledger #5701) | `tests/passage.rs`: graph triples, literal round trip and refusal words |
 
 ## References
 

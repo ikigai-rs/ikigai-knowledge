@@ -273,3 +273,363 @@ fn a_document_whose_passage_names_would_not_read_back_is_refused() {
         }
     }
 }
+
+#[test]
+fn plain_passage_keeps_its_bytes_and_document_dependency() {
+    let scratch = home();
+    let kernel = kernel(&scratch);
+    let cap = caller(&scratch);
+    let request = get(&ikigai_knowledge::passage_iri(&doc("docs/a.md"), 0, 7));
+    let answer = issue(&kernel, request.clone(), &cap).unwrap();
+    assert_eq!(answer.bytes.as_slice(), b"# Alpha");
+    let mut threads: Vec<&str> = answer.threads().iter().map(|t| t.as_str()).collect();
+    threads.sort_unstable();
+    assert_eq!(
+        threads,
+        ["urn:knowledge:file:path:docs/a.md", request.target.as_str()]
+    );
+    assert!(kernel.is_cached(&request, &cap));
+    kernel.cut(doc("source/unrelated.ttl").as_str());
+    assert!(kernel.is_cached(&request, &cap));
+    kernel.cut(doc("docs/a.md").as_str());
+    assert!(!kernel.is_cached(&request, &cap));
+}
+
+#[test]
+fn passage_graph_face_exists() {
+    let scratch = home();
+    let kernel = kernel(&scratch);
+    let name = ikigai_knowledge::passage_iri(&doc("docs/a.md"), 0, 7);
+    let answer = issue(
+        &kernel,
+        request(Verb::Source, &name, &[("as", "text/turtle")]),
+        &caller(&scratch),
+    )
+    .unwrap();
+    assert_eq!(answer.repr_type.media_type, "text/turtle");
+}
+
+const BASE: &str = "@prefix k: <https://ikigai-rs.dev/ns/knowledge#> .\n@prefix d: <http://purl.org/dc/terms/> .\n<> k:documentBase <urn:knowledge:file:path:docs/> ";
+const LICENSE: &str = "http://purl.org/dc/terms/license";
+const RIGHTS: &str = "http://purl.org/dc/terms/rights";
+
+fn graph(kernel: &Kernel, name: &str, cap: &Capability, media: &str) -> Vec<oxrdf::Triple> {
+    let answer = issue(kernel, request(Verb::Source, name, &[("as", media)]), cap).unwrap();
+    assert_eq!(answer.repr_type.media_type, media);
+    if media == "text/turtle" {
+        oxttl::TurtleParser::new()
+            .for_slice(&answer.bytes)
+            .map(Result::unwrap)
+            .collect()
+    } else {
+        oxttl::NTriplesParser::new()
+            .for_slice(&answer.bytes)
+            .map(Result::unwrap)
+            .collect()
+    }
+}
+
+fn alias_passage() -> String {
+    ikigai_knowledge::passage_iri(&ikigai_knowledge::document_iri("docs", "a.md"), 0, 7)
+}
+
+#[test]
+fn graph_carries_the_source_terms_and_named_cited_range() {
+    use oxrdf::{Literal, NamedNode, Triple};
+    let scratch = home();
+    scratch.declare("docs", &format!("{BASE}; d:license <https://example.org/license>; d:rights \"Crédit\"@fr, \"Credit\"@en ."));
+    let kernel = kernel(&scratch);
+    let name = alias_passage();
+    let cap = reader(&scratch, "docs");
+    let triples = graph(&kernel, &name, &cap, "text/turtle");
+    let nt = graph(&kernel, &name, &cap, "application/n-triples");
+    assert_eq!(
+        triples.iter().collect::<std::collections::HashSet<_>>(),
+        nt.iter().collect()
+    );
+    let n = |s: &str| NamedNode::new(s).unwrap();
+    let p = n(&name);
+    for t in [
+        Triple::new(p.clone(), n(LICENSE), n("https://example.org/license")),
+        Triple::new(
+            p.clone(),
+            n(RIGHTS),
+            Literal::new_language_tagged_literal("Crédit", "fr").unwrap(),
+        ),
+        Triple::new(
+            p.clone(),
+            n(RIGHTS),
+            Literal::new_language_tagged_literal("Credit", "en").unwrap(),
+        ),
+        Triple::new(
+            p.clone(),
+            n("http://www.w3.org/ns/oa#hasSource"),
+            n(&ikigai_knowledge::document_iri("docs", "a.md")),
+        ),
+        Triple::new(
+            n(&ikigai_knowledge::document_iri("docs", "a.md")),
+            n("http://purl.org/dc/terms/source"),
+            n("urn:knowledge:source:name:docs"),
+        ),
+        Triple::new(
+            n(&format!("{name}#quote")),
+            n("http://www.w3.org/ns/oa#exact"),
+            Literal::new_simple_literal("# Alpha"),
+        ),
+        Triple::new(
+            p.clone(),
+            n("http://www.w3.org/ns/oa#hasSelector"),
+            n(&format!("{name}#position")),
+        ),
+        Triple::new(
+            n(&format!("{name}#position")),
+            n("http://www.w3.org/ns/oa#start"),
+            Literal::new_typed_literal(
+                "0",
+                n("http://www.w3.org/2001/XMLSchema#nonNegativeInteger"),
+            ),
+        ),
+        Triple::new(
+            n(&format!("{name}#position")),
+            n("http://www.w3.org/ns/oa#end"),
+            Literal::new_typed_literal(
+                "7",
+                n("http://www.w3.org/2001/XMLSchema#nonNegativeInteger"),
+            ),
+        ),
+    ] {
+        assert!(triples.contains(&t), "missing {t}");
+    }
+    assert!(triples.iter().all(
+        |t| !matches!(t.subject, oxrdf::NamedOrBlankNode::BlankNode(_))
+            && !matches!(t.object, oxrdf::Term::BlankNode(_))
+    ));
+}
+
+#[test]
+fn absent_terms_stay_absent_for_alias_and_plain_document() {
+    let scratch = home();
+    scratch.declare("docs", &format!("{BASE}."));
+    let kernel = kernel(&scratch);
+    let cap = reader(&scratch, "docs");
+    for name in [
+        alias_passage(),
+        ikigai_knowledge::passage_iri(&doc("docs/a.md"), 0, 7),
+    ] {
+        let triples = graph(&kernel, &name, &cap, "text/turtle");
+        assert!(!triples
+            .iter()
+            .any(|t| [LICENSE, RIGHTS].contains(&t.predicate.as_str())));
+    }
+}
+
+#[test]
+fn bad_source_terms_are_refused_naming_file_and_term() {
+    let scratch = home();
+    let kernel = kernel(&scratch);
+    let cap = reader(&scratch, "docs");
+    for (terms, term) in [
+        ("d:license <urn:license:one>, <urn:license:two>", "license"),
+        ("d:license \"not an IRI\"", "license"),
+        ("d:rights <urn:credit>", "rights"),
+        ("d:rights 42", "rights"),
+    ] {
+        scratch.declare("docs", &format!("{BASE}; {terms}."));
+        kernel.cut(doc("source/docs.ttl").as_str());
+        match issue(
+            &kernel,
+            request(Verb::Source, &alias_passage(), &[("as", "text/turtle")]),
+            &cap,
+        ) {
+            Err(Error::Endpoint(why)) => {
+                assert!(why.contains("knowledge/source/docs.ttl"), "{why}");
+                assert!(why.contains(term), "{why}");
+            }
+            other => panic!("expected refusal, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn credit_line_round_trips_special_characters() {
+    let scratch = home();
+    scratch.declare(
+        "docs",
+        &format!("{BASE}; d:rights \"Quote: \\\" < \\\\ \\nnext\" ."),
+    );
+    let triples = graph(
+        &kernel(&scratch),
+        &alias_passage(),
+        &reader(&scratch, "docs"),
+        "text/turtle",
+    );
+    let credit = triples
+        .iter()
+        .find(|t| t.predicate.as_str() == RIGHTS)
+        .unwrap();
+    assert_eq!(
+        credit.object,
+        oxrdf::Literal::new_simple_literal("Quote: \" < \\ \nnext").into()
+    );
+}
+
+#[test]
+fn editing_declaration_refreshes_graph_and_plain_alias_passage() {
+    let scratch = home();
+    scratch.declare("docs", &format!("{BASE}; d:license <urn:license:old>."));
+    let kernel = kernel(&scratch);
+    let cap = reader(&scratch, "docs");
+    let name = alias_passage();
+    let plain = get(&name);
+    let graph_request = request(Verb::Source, &name, &[("as", "text/turtle")]);
+    assert_eq!(
+        text(&issue(&kernel, plain.clone(), &cap).unwrap()),
+        "# Alpha"
+    );
+    assert!(graph(&kernel, &name, &cap, "text/turtle")
+        .iter()
+        .any(|t| t.object.to_string() == "<urn:license:old>"));
+    assert!(kernel.is_cached(&plain, &cap));
+    assert!(kernel.is_cached(&graph_request, &cap));
+    scratch.declare("docs", &format!("{BASE}; d:license <urn:license:new>."));
+    kernel.cut(doc("source/docs.ttl").as_str());
+    assert!(!kernel.is_cached(&plain, &cap));
+    assert!(!kernel.is_cached(&graph_request, &cap));
+    assert_eq!(text(&issue(&kernel, plain, &cap).unwrap()), "# Alpha");
+    assert!(graph(&kernel, &name, &cap, "text/turtle")
+        .iter()
+        .any(|t| t.object.to_string() == "<urn:license:new>"));
+}
+
+#[test]
+fn graph_refuses_a_caller_without_the_declaration_file_grant() {
+    let scratch = home();
+    scratch.declare("docs", &format!("{BASE}; d:license <urn:license:one>."));
+    let cap = Capability::scoped([
+        ikigai_knowledge::source_scope("docs"),
+        format!(
+            "urn:cap:fs:read:{}",
+            scratch.knowledge().join("docs").display()
+        ),
+    ]);
+    let result = issue(
+        &kernel(&scratch),
+        request(Verb::Source, &alias_passage(), &[("as", "text/turtle")]),
+        &cap,
+    );
+    match result {
+        Err(Error::Denied(why)) => assert!(!why.is_empty(), "a refusal explains the missing grant"),
+        other => panic!("expected Denied, got {other:?}"),
+    }
+}
+
+#[test]
+fn graph_reads_declaration_even_when_the_alias_is_independently_readable() {
+    use ikigai_core::{
+        Description, EndpointSpace, Fallback, FnEndpoint, ReprType, Representation, Space,
+        UriTemplate,
+    };
+    use std::sync::Arc;
+    let scratch = home();
+    scratch.declare("docs", &format!("{BASE}; d:license <urn:license:one>."));
+    let alias = ikigai_knowledge::document_iri("docs", "a.md");
+    let stub = FnEndpoint::new("document-stub", |_| {
+        Ok(Representation::new(
+            ReprType::new("text/plain"),
+            b"# Alpha".to_vec(),
+        ))
+    })
+    .with_description(
+        Description::new("document-stub")
+            .verb(Verb::Source)
+            .output("text/plain"),
+    );
+    let custom = EndpointSpace::new().bind(UriTemplate::parse(&alias).unwrap(), stub);
+    let spaces: Vec<Arc<dyn Space>> = vec![
+        Arc::new(custom),
+        Arc::new(ikigai_knowledge::space()),
+        Arc::new(mount(&scratch)),
+    ];
+    let kernel = Kernel::new(Arc::new(Fallback::new(spaces)));
+    let cap = Capability::scoped([
+        ikigai_knowledge::source_scope("docs"),
+        format!(
+            "urn:cap:fs:read:{}",
+            scratch.knowledge().join("docs").display()
+        ),
+    ]);
+    assert_eq!(
+        text(&issue(&kernel, get(&alias_passage()), &cap).unwrap()),
+        "# Alpha"
+    );
+    match issue(
+        &kernel,
+        request(Verb::Source, &alias_passage(), &[("as", "text/turtle")]),
+        &cap,
+    ) {
+        Err(Error::Denied(why)) => assert!(!why.is_empty(), "a refusal explains the missing grant"),
+        other => panic!("expected Denied, got {other:?}"),
+    }
+    let no_source =
+        Capability::scoped([format!("urn:cap:fs:read:{}", scratch.knowledge().display())]);
+    match issue(
+        &kernel,
+        request(Verb::Source, &alias_passage(), &[("as", "text/turtle")]),
+        &no_source,
+    ) {
+        Err(Error::Denied(why)) => assert!(
+            why.contains(&ikigai_knowledge::source_scope("docs")),
+            "{why}"
+        ),
+        other => panic!("expected source grant refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn passage_description_lists_its_faces_and_unknown_face_is_refused() {
+    let scratch = home();
+    let kernel = kernel(&scratch);
+    let name = ikigai_knowledge::passage_iri(&doc("docs/a.md"), 0, 7);
+    let described = format!(
+        "{:?}",
+        kernel.describe(&Iri::parse(&name).unwrap()).unwrap()
+    );
+    for part in ["as", "text/plain", "text/turtle", "application/n-triples"] {
+        assert!(described.contains(part), "missing {part}: {described}");
+    }
+    match issue(
+        &kernel,
+        request(Verb::Source, &name, &[("as", "image/png")]),
+        &caller(&scratch),
+    ) {
+        Err(Error::InvalidArgument { name, detail }) => {
+            assert_eq!(name, "as");
+            for part in ["text/plain", "text/turtle", "application/n-triples"] {
+                assert!(detail.contains(part), "{detail}");
+            }
+        }
+        other => panic!("expected an as refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn plain_aliased_passage_keeps_its_bytes_and_dependencies() {
+    let scratch = home();
+    scratch.declare("docs", &format!("{BASE}."));
+    let kernel = kernel(&scratch);
+    let cap = reader(&scratch, "docs");
+    let name = alias_passage();
+    let answer = issue(&kernel, get(&name), &cap).unwrap();
+    assert_eq!(answer.bytes.as_slice(), b"# Alpha");
+    let mut threads: Vec<&str> = answer.threads().iter().map(|t| t.as_str()).collect();
+    threads.sort_unstable();
+    assert_eq!(
+        threads,
+        [
+            "urn:knowledge:document:source:docs:id:a.md",
+            "urn:knowledge:file:path:docs/a.md",
+            "urn:knowledge:file:path:source/docs.ttl",
+            name.as_str(),
+        ]
+    );
+}

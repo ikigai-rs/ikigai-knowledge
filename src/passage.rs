@@ -31,10 +31,14 @@ use async_trait::async_trait;
 use ikigai_core::{
     ArgSpec, Description, Endpoint, Error, Invocation, Iri, ReprType, Representation, Result, Verb,
 };
-use oxrdf::{NamedOrBlankNode, Term};
+use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
 
 use crate::document::{split_alias, DOCUMENT_PREFIX};
-use crate::{check_name, read_turtle, FILE_PREFIX, FILE_TEMPLATE, FS_READ, XSD_STRING};
+use crate::graph::write_graph;
+use crate::{
+    check_name, read_turtle, source_file, source_iri, source_scope, FILE_PREFIX, FILE_TEMPLATE,
+    FS_READ, XSD_STRING,
+};
 
 /// The IRI template a chunking rule is served at.
 pub const CHUNKING_TEMPLATE: &str = "urn:knowledge:chunking:name:{n}";
@@ -66,6 +70,69 @@ pub const MAX_CHARACTERS: &str = "https://ikigai-rs.dev/ns/knowledge#maxCharacte
 pub const MAX_PASSAGE: usize = 100_000;
 
 const TEXT: &str = "text/plain";
+
+const LICENSE: &str = "http://purl.org/dc/terms/license";
+const RIGHTS: &str = "http://purl.org/dc/terms/rights";
+const OA: &str = "http://www.w3.org/ns/oa#";
+const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+const XSD_NON_NEGATIVE: &str = "http://www.w3.org/2001/XMLSchema#nonNegativeInteger";
+
+/// The named position selector shared by all cited ranges.
+pub(crate) fn position_triples(
+    target: NamedNode,
+    position: NamedNode,
+    start: usize,
+    end: usize,
+) -> Vec<Triple> {
+    let oa = |name: &str| NamedNode::new_unchecked(format!("{OA}{name}"));
+    let count = |n: usize| {
+        Literal::new_typed_literal(n.to_string(), NamedNode::new_unchecked(XSD_NON_NEGATIVE))
+    };
+    vec![
+        Triple::new(target, oa("hasSelector"), position.clone()),
+        Triple::new(
+            position.clone(),
+            NamedNode::new_unchecked(RDF_TYPE),
+            oa("TextPositionSelector"),
+        ),
+        Triple::new(position.clone(), oa("start"), count(start)),
+        Triple::new(position, oa("end"), count(end)),
+    ]
+}
+
+/// Terms are checked only when a consumer needs them, like the lift configuration.
+pub(crate) fn source_terms(
+    triples: &[Triple],
+    base: &str,
+    path: &str,
+) -> Result<Vec<(NamedNode, Term)>> {
+    let mut terms = Vec::new();
+    let mut licenses = 0;
+    for triple in triples
+        .iter()
+        .filter(|t| matches!(&t.subject, NamedOrBlankNode::NamedNode(s) if s.as_str() == base))
+    {
+        match triple.predicate.as_str() {
+            LICENSE => {
+                licenses += 1;
+                if licenses > 1 || !matches!(triple.object, Term::NamedNode(_)) {
+                    return Err(Error::Endpoint(format!(
+                        "{path}: <{LICENSE}> must be stated at most once, as an IRI"
+                    )));
+                }
+            }
+            RIGHTS if !matches!(&triple.object, Term::Literal(l) if l.language().is_some() || l.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#string") => {
+                return Err(Error::Endpoint(format!(
+                    "{path}: <{RIGHTS}> must be a plain or language-tagged literal credit line"
+                )))
+            }
+            RIGHTS => {}
+            _ => continue,
+        }
+        terms.push((triple.predicate.clone(), triple.object.clone()));
+    }
+    Ok(terms)
+}
 
 /// The scope that reads the chunking rule called `name`.
 ///
@@ -433,6 +500,13 @@ pub(crate) fn bound(inv: &Invocation<'_>, name: &str) -> Result<usize> {
 #[async_trait]
 impl Endpoint for PassageEndpoint {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        let media = match inv.inline_str("as").ok().map(|s| ikigai_core::media_type_essence(s.trim())) {
+            None => TEXT,
+            Some(s) if s.is_empty() || s == TEXT => TEXT,
+            Some(s) if s == "text/turtle" => "text/turtle",
+            Some(s) if s == "application/n-triples" => "application/n-triples",
+            Some(s) => return Err(Error::InvalidArgument { name: "as".to_string(), detail: format!("`{s}` is not a passage face: ask for text/plain, text/turtle or application/n-triples") }),
+        };
         let document = document_arg(inv)?;
         let start = bound(inv, "start")?;
         let end = bound(inv, "end")?;
@@ -452,7 +526,75 @@ impl Endpoint for PassageEndpoint {
                 "no passage {start}-{end} in `{document}`: it has {length} characters"
             )));
         }
-        Ok(text_answer(slice(&text, start, end)))
+        let exact = slice(&text, start, end);
+        if media == TEXT {
+            return Ok(text_answer(exact));
+        }
+        let target = NamedNode::new(inv.request.target.as_str())
+            .map_err(|e| Error::Endpoint(format!("passage IRI: {e}")))?;
+        // A file IRI may already have a fragment; do not introduce a second `#`.
+        let separator = if target.as_str().contains('#') {
+            "-"
+        } else {
+            "#"
+        };
+        let selector = |kind: &str| {
+            NamedNode::new(format!("{}{separator}{kind}", target.as_str()))
+                .map_err(|e| Error::Endpoint(format!("selector IRI: {e}")))
+        };
+        let position = selector("position")?;
+        let quote = selector("quote")?;
+        let oa = |name: &str| NamedNode::new_unchecked(format!("{OA}{name}"));
+        let mut triples = vec![
+            Triple::new(
+                target.clone(),
+                NamedNode::new_unchecked(RDF_TYPE),
+                oa("SpecificResource"),
+            ),
+            Triple::new(
+                target.clone(),
+                oa("hasSource"),
+                NamedNode::new_unchecked(&document),
+            ),
+            Triple::new(target.clone(), oa("hasSelector"), quote.clone()),
+            Triple::new(
+                quote.clone(),
+                NamedNode::new_unchecked(RDF_TYPE),
+                oa("TextQuoteSelector"),
+            ),
+            Triple::new(quote, oa("exact"), Literal::new_simple_literal(exact)),
+        ];
+        triples.extend(position_triples(target.clone(), position, start, end));
+        if let Some((source, _)) = split_alias(&document) {
+            if !inv.capability.allows(&source_scope(source)) {
+                return Err(Error::Denied(
+                    format!(
+                        "reading the source `{source}` takes `{}`",
+                        source_scope(source)
+                    )
+                    .into(),
+                ));
+            }
+            let base = source_iri(source);
+            let path = format!("knowledge/source/{source}.ttl");
+            let declaration = read_turtle(
+                inv,
+                &source_file(source)?,
+                &base,
+                &format!("source `{source}`"),
+                &path,
+            )
+            .await?;
+            triples.push(Triple::new(
+                NamedNode::new_unchecked(&document),
+                NamedNode::new_unchecked("http://purl.org/dc/terms/source"),
+                NamedNode::new_unchecked(&base),
+            ));
+            for (predicate, object) in source_terms(&declaration, &base, &path)? {
+                triples.push(Triple::new(target.clone(), predicate, object));
+            }
+        }
+        write_graph(triples, media)
     }
 
     fn describe(&self) -> Description {
@@ -465,7 +607,10 @@ impl Endpoint for PassageEndpoint {
                  (urn:knowledge:file:path:{path}) or a source's document \
                  (urn:knowledge:document:source:{s}:id:{id}), read through the kernel under the caller's \
                  file read. A range past the text is not-found. Cached under the document's \
-                 thread. text/plain.",
+                 thread. text/plain by default; as=text/turtle or as=application/n-triples \
+                 gives the cited range, source and stated license and credit lines as a graph. \
+                 For an alias, the graph also reads the source declaration under the caller's \
+                 source and file grants, and depends on its file; refusal is reported.",
             )
             .verb(Verb::Source)
             .verb(Verb::Meta)
@@ -488,6 +633,9 @@ impl Endpoint for PassageEndpoint {
                     .class(XSD_STRING)
                     .binding(),
             )
+            .input(ArgSpec::new("as").summary("the face: text/plain (default), text/turtle or application/n-triples").class(XSD_STRING).optional())
             .output(TEXT)
+            .output("text/turtle")
+            .output("application/n-triples")
     }
 }

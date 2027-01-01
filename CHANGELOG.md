@@ -10,6 +10,11 @@
 
 ### Minor
 
+- Source declarations may state `dcterms:license` and credit lines in `dcterms:rights`;
+  a passage's Turtle or N-Triples face carries the source's stated terms and its cited range
+  (ledger #5701). This states terms and enforces nothing. No stored state changes, older
+  declarations read as before, and the plain passage face is unchanged.
+
 - A source declares how its documents are lifted, mapped, chosen and kept (ledger #4800):
   `knowledge:lift`, `knowledge:mapping`, `knowledge:include` and `knowledge:mode`. New names:
   `urn:knowledge:structure:document:{d}` (a document's structure) and
